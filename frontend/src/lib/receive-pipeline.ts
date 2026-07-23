@@ -1,5 +1,6 @@
 import { TRANSFER_COMPLETE_SENTINEL, WRITE_BATCH_SIZE, decodeCancel } from "./protocol";
 import type { BufferedControlChannel } from "./buffered-channel";
+import type { FileSink, RequestSink } from "./file-sink";
 import { TransferCancelled } from "./send-pipeline";
 
 export interface ReceiveProgress {
@@ -14,74 +15,59 @@ export interface TransferMeta {
 }
 
 /**
- * Prompts the user for a save location. Must return the *handle*, not just a
- * writable: resuming after a drop requires reopening the same file, and a
- * FileSystemWritableFileStream cannot be revived once closed.
+ * Thrown when the channel dies mid-transfer with bytes already committed.
+ *
+ * Carries the sink so the caller can decide whether a resume is even possible
+ * — only the File System Access sink can be reopened and appended to.
  */
-export type RequestDestination = (meta: TransferMeta) => Promise<FileSystemFileHandle>;
-
-/** Thrown when the channel dies mid-transfer with bytes already committed. */
 export class TransferInterrupted extends Error {
   readonly bytesWritten: number;
   readonly meta: TransferMeta;
-  readonly handle: FileSystemFileHandle;
+  readonly sink: FileSink;
 
-  constructor(bytesWritten: number, meta: TransferMeta, handle: FileSystemFileHandle) {
+  constructor(bytesWritten: number, meta: TransferMeta, sink: FileSink) {
     super("Connection lost mid-transfer.");
     this.name = "TransferInterrupted";
     this.bytesWritten = bytesWritten;
     this.meta = meta;
-    this.handle = handle;
+    this.sink = sink;
   }
 }
 
 export interface ReceiveOptions {
   /** Carried over from an interrupted attempt to continue where it stopped. */
-  resume?: { fromOffset: number; handle: FileSystemFileHandle };
+  resume?: { fromOffset: number; sink: FileSink };
+  /** Feeds each written chunk to a hasher for end-to-end verification. */
+  onBytes?: (chunk: Uint8Array) => void;
 }
 
 /**
- * Streams incoming chunks straight to disk. Nothing is accumulated beyond one
- * write batch, which is what keeps a 100GB receive within a few MB of RAM.
+ * Streams incoming chunks straight to the sink. Nothing is accumulated beyond
+ * one write batch, which is what keeps a 100GB receive within a few MB of RAM.
  */
 export async function receiveFile(
   control: BufferedControlChannel,
   data: RTCDataChannel,
-  requestDestination: RequestDestination,
+  requestSink: RequestSink,
   onProgress: (progress: ReceiveProgress) => void,
   options: ReceiveOptions = {},
-): Promise<void> {
+): Promise<string | null> {
   // Always consumed, including on resume: the sender re-announces the file on
   // every attempt, and leaving it unread would strand it in the queue.
   const meta = await waitForMeta(control);
 
   const resuming = options.resume;
-  let handle: FileSystemFileHandle;
-  let writable: FileSystemWritableFileStream;
-  let writtenBytes: number;
+  const sink = resuming ? resuming.sink : await requestSink({ fileName: meta.fileName, fileSize: meta.fileSize });
+  let writtenBytes = resuming ? resuming.fromOffset : 0;
 
-  if (resuming) {
-    handle = resuming.handle;
-    writtenBytes = resuming.fromOffset;
-    // keepExistingData defaults to FALSE, which truncates the file to zero.
-    // Omitting it here would silently destroy every byte already received -
-    // the exact data this resume exists to preserve.
-    writable = await handle.createWritable({ keepExistingData: true });
-    await writable.seek(writtenBytes);
-  } else {
-    handle = await requestDestination(meta);
-    writtenBytes = 0;
-    writable = await handle.createWritable();
-  }
-
-  await new Promise<void>((resolve, reject) => {
+  return await new Promise<string | null>((resolve, reject) => {
     let writeQueue: Promise<void> = Promise.resolve();
     let sawSentinel = false;
     let settled = false;
 
     // Arriving chunks are coalesced into one write per WRITE_BATCH_SIZE.
     // `writtenBytes` only advances once a write resolves, so a resume offset
-    // always describes bytes genuinely on disk rather than bytes merely
+    // always describes bytes genuinely committed rather than bytes merely
     // received - resending a little is harmless, claiming to have written
     // something we didn't is not.
     let batch: Uint8Array[] = [];
@@ -102,9 +88,8 @@ export async function receiveFile(
             merged.set(piece, at);
             at += piece.byteLength;
           }
-          // One write in flight at a time - FileSystemWritableFileStream
-          // permits no more.
-          await writable.write(merged);
+          await sink.write(merged);
+          options.onBytes?.(merged);
           writtenBytes += total;
           onProgress({ receivedBytes: writtenBytes, totalBytes: meta.fileSize });
         })
@@ -116,10 +101,10 @@ export async function receiveFile(
         sawSentinel = true;
         flush();
         writeQueue
-          .then(() => writable.close())
-          .then(() => {
+          .then(() => sink.close())
+          .then(async () => {
             settled = true;
-            resolve();
+            resolve(await waitForDigest(control, meta.transferId));
           }, reject);
         return;
       }
@@ -133,7 +118,7 @@ export async function receiveFile(
         settled = true;
         flush();
         writeQueue
-          .then(() => writable.close())
+          .then(() => sink.abort())
           .catch(() => {})
           .then(() => reject(new TransferCancelled(cancelled.by, cancelled.reason)));
         return;
@@ -151,14 +136,11 @@ export async function receiveFile(
     const onChannelLost = () => {
       if (sawSentinel || settled) return; // normal teardown after completion
       settled = true;
-      // Commit whatever arrived before the drop. FSA writes land in a swap file
-      // and only move into the real file on close(), so skipping this discards
-      // exactly the bytes a resume would build on.
       flush();
       writeQueue
-        .then(() => writable.close())
+        .then(() => sink.abort())
         .catch(() => {})
-        .then(() => reject(new TransferInterrupted(writtenBytes, meta, handle)));
+        .then(() => reject(new TransferInterrupted(writtenBytes, meta, sink)));
     };
 
     data.addEventListener("message", onMessage);
@@ -184,4 +166,32 @@ function waitForMeta(control: BufferedControlChannel): Promise<TransferMeta> {
     const meta = m as Extract<typeof m, { type: "transfer-meta" }>;
     return { transferId: meta.transferId, fileName: meta.fileName, fileSize: meta.fileSize };
   });
+}
+
+/**
+ * The sender's whole-file digest, or null if it didn't send one.
+ *
+ * It travels on the control channel and the sentinel on the data channel, and
+ * SCTP does not order across channels - so it may land either side of
+ * completion. The buffered control channel means an early one is still there
+ * to be read, and this bounded wait covers a late one without hanging the
+ * transfer if the peer is an older build that never sends it.
+ */
+async function waitForDigest(
+  control: BufferedControlChannel,
+  transferId: string,
+): Promise<string | null> {
+  const giveUp = new AbortController();
+  const timer = setTimeout(() => giveUp.abort(new Error("no digest")), 5_000);
+  try {
+    const message = await control.waitFor(
+      (m) => m.type === "file-digest" && m.transferId === transferId,
+      giveUp.signal,
+    );
+    return message.type === "file-digest" ? message.sha256 : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }

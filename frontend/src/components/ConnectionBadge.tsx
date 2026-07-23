@@ -12,7 +12,7 @@ const LABEL: Record<ConnectionKind, { title: string; detail: string }> = {
   unknown: { title: "Connected", detail: "Peer to peer" },
 };
 
-export function ConnectionBadge({ kind }: { kind: ConnectionKind }) {
+export function ConnectionBadge({ kind, safety }: { kind: ConnectionKind; safety?: string | null }) {
   const { title, detail } = LABEL[kind];
   const relayed = kind === "relayed";
 
@@ -27,6 +27,20 @@ export function ConnectionBadge({ kind }: { kind: ConnectionKind }) {
       </div>
       <p className="text-[15px] font-medium text-ink">{title}</p>
       <p className={`text-[13px] ${relayed ? "font-medium text-accent" : "text-muted"}`}>{detail}</p>
+
+      {/*
+        Only meaningful if the other person checks it, so it says what to do
+        rather than just displaying a number. See safetyCode() for what a
+        mismatch would actually mean.
+      */}
+      {safety && (
+        <div className="mt-1 flex flex-col items-center gap-0.5">
+          <p className="safety-code font-mono text-[15px] font-semibold tracking-[0.2em] text-ink tabular-nums">
+            {safety}
+          </p>
+          <p className="text-[11px] text-muted">Safety code — should match on both devices</p>
+        </div>
+      )}
     </div>
   );
 }

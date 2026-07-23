@@ -5,11 +5,15 @@
 
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { startSignalingServer, startStaticServer } from "./helpers/harness.mjs";
 import {
   instrumentPeerConnections,
   instrumentSendSizes,
   launchBrowser,
+  makePayload,
+  withoutFileSystemAccess,
   openApp,
   stubReceiverPicker,
   stubSenderPicker,
@@ -45,6 +49,31 @@ async function pairAndStart(senderPage, receiverPage) {
   await receiverPage.getByPlaceholder("Input key").fill(code);
   await receiverPage.getByRole("button", { name: "Connect" }).click();
   return code;
+}
+
+/** Opens both pages and pairs them, leaving contexts for the caller to close. */
+async function startPair({ payloadBytes = PAYLOAD_BYTES } = {}) {
+  const senderCtx = await browser.newContext();
+  const receiverCtx = await browser.newContext();
+  await stubSenderPicker(senderCtx, { size: payloadBytes });
+  await stubReceiverPicker(receiverCtx, {});
+  const senderPage = await openApp(senderCtx, statics.origin, "sender", diagnostics);
+  const receiverPage = await openApp(receiverCtx, statics.origin, "receiver", diagnostics);
+  await pairAndStart(senderPage, receiverPage);
+  return { senderCtx, receiverCtx, senderPage, receiverPage };
+}
+
+async function finishTransfer(senderPage, receiverPage, timeoutMs = 120_000) {
+  await senderPage.waitForFunction(
+    () => document.body.innerText.includes("Transfer complete"),
+    undefined,
+    { timeout: timeoutMs },
+  );
+  await receiverPage.waitForFunction(
+    () => document.body.innerText.includes("Transfer complete"),
+    undefined,
+    { timeout: timeoutMs },
+  );
 }
 
 async function runTransfer({
@@ -353,6 +382,180 @@ describe("end-to-end file transfer", () => {
       assert.match(await page.locator(".error").innerText(), /expired or is invalid/i);
     } finally {
       await ctx.close();
+    }
+  });
+
+  it("sends from a browser with no File System Access API (Firefox/Safari)", async () => {
+    // The send path only ever needed a File, and drag-drop plus <input
+    // type=file> produce one everywhere. This deletes the Chromium pickers
+    // outright so the test exercises the universal path rather than assuming
+    // it works.
+    diagnostics = [];
+    const senderCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext();
+    await withoutFileSystemAccess(senderCtx);
+    await stubReceiverPicker(receiverCtx, {});
+
+    const payload = makePayload(PAYLOAD_BYTES);
+    const srcHash = createHash("sha256").update(payload).digest("hex");
+
+    try {
+      const senderPage = await openApp(senderCtx, statics.origin, "sender-nofsa", diagnostics);
+      const receiverPage = await openApp(receiverCtx, statics.origin, "receiver-nofsa", diagnostics);
+
+      // A real native file chooser, driven the way any other browser would.
+      const [chooser] = await Promise.all([
+        senderPage.waitForEvent("filechooser"),
+        senderPage.getByRole("button", { name: "Choose file" }).click(),
+      ]);
+      await chooser.setFiles({
+        name: "payload.bin",
+        mimeType: "application/octet-stream",
+        buffer: payload,
+      });
+
+      await senderPage.getByRole("button", { name: "Send", exact: true }).click();
+      await senderPage.waitForFunction(
+        () => /^\d{6}$/.test(document.querySelector(".code")?.textContent?.trim() ?? ""),
+        undefined,
+        { timeout: 20_000 },
+      );
+      const code = (await senderPage.locator(".code").textContent()).trim();
+
+      await receiverPage.getByPlaceholder("Input key").fill(code);
+      await receiverPage.getByRole("button", { name: "Connect" }).click();
+
+      await receiverPage.waitForFunction(
+        () => document.body.innerText.includes("Transfer complete"),
+        undefined,
+        { timeout: 120_000 },
+      );
+
+      const dst = await receiverPage.evaluate(() => window.__test);
+      assert.equal(dst.dstSize, PAYLOAD_BYTES, `size mismatch without FSA${failureContext()}`);
+      assert.equal(dst.dstHash, srcHash, `hash mismatch without FSA${failureContext()}`);
+    } finally {
+      await senderCtx.close();
+      await receiverCtx.close();
+    }
+  });
+
+  it("receives via the Service Worker when there is no File System Access API", async () => {
+    // The Firefox/Safari receive path. FSA is deleted, so the receive card
+    // must fall back to streaming into a real browser download - which
+    // Playwright captures, letting us hash the actual delivered file rather
+    // than an in-page stub.
+    diagnostics = [];
+    const senderCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext({ acceptDownloads: true });
+    await stubSenderPicker(senderCtx, { size: PAYLOAD_BYTES });
+    await withoutFileSystemAccess(receiverCtx);
+
+    try {
+      const senderPage = await openApp(senderCtx, statics.origin, "sender-sw", diagnostics);
+      const receiverPage = await openApp(receiverCtx, statics.origin, "receiver-sw", diagnostics);
+
+      await senderPage.getByRole("button", { name: "Choose file" }).click();
+      await senderPage.getByRole("button", { name: "Send", exact: true }).click();
+      await senderPage.waitForFunction(
+        () => /^\d{6}$/.test(document.querySelector(".code")?.textContent?.trim() ?? ""),
+        undefined,
+        { timeout: 20_000 },
+      );
+      const code = (await senderPage.locator(".code").textContent()).trim();
+
+      const downloadPromise = receiverPage.waitForEvent("download", { timeout: 120_000 });
+      await receiverPage.getByPlaceholder("Input key").fill(code);
+      await receiverPage.getByRole("button", { name: "Connect" }).click();
+
+      const download = await downloadPromise;
+      const file = await download.path();
+      assert.ok(file, `no download was produced${failureContext()}`);
+
+      const bytes = await readFile(file);
+      const src = await senderPage.evaluate(() => window.__test);
+      assert.equal(bytes.length, PAYLOAD_BYTES, `download size mismatch${failureContext()}`);
+      assert.equal(
+        createHash("sha256").update(bytes).digest("hex"),
+        src.srcHash,
+        `Service Worker download hash mismatch${failureContext()}`,
+      );
+      assert.equal(download.suggestedFilename(), "payload.bin", "filename should survive the SW");
+    } finally {
+      await senderCtx.close();
+      await receiverCtx.close();
+    }
+  });
+
+  it("verifies the received file against the sender's checksum", async () => {
+    diagnostics = [];
+    // Large enough that the in-flight card - which is where the safety code
+    // lives - stays on screen long enough to read from both sides.
+    const { receiverPage, senderPage, senderCtx, receiverCtx } = await startPair({
+      payloadBytes: BIG_PAYLOAD_BYTES,
+    });
+    try {
+      await senderPage.locator(".safety-code").waitFor({ state: "visible", timeout: 60_000 });
+      const senderCode = await senderPage.locator(".safety-code").innerText();
+      await receiverPage.locator(".safety-code").waitFor({ state: "visible", timeout: 60_000 });
+      const receiverCode = await receiverPage.locator(".safety-code").innerText();
+
+      await finishTransfer(senderPage, receiverPage, 180_000);
+      const status = await receiverPage.locator(".verify-status").innerText();
+      assert.match(status, /Verified/i, `expected a verified checksum${failureContext()}`);
+
+      assert.match(senderCode.trim(), /^\d{5}$/, "safety code should be 5 digits");
+      assert.equal(
+        senderCode.trim(),
+        receiverCode.trim(),
+        `safety codes differ between peers - a matching pair is the entire point${failureContext()}`,
+      );
+    } finally {
+      await senderCtx.close();
+      await receiverCtx.close();
+    }
+  });
+
+  it("reports a mismatch when bytes are corrupted in flight", async () => {
+    // Proves the check is load-bearing rather than decorative: flip a byte on
+    // the wire and the receiver must say so instead of reporting success.
+    diagnostics = [];
+    const senderCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext();
+    await stubSenderPicker(senderCtx, { size: PAYLOAD_BYTES });
+    await stubReceiverPicker(receiverCtx, {});
+    // Corrupt one chunk on the way out, after hashing but before sending.
+    await senderCtx.addInitScript(() => {
+      const send = RTCDataChannel.prototype.send;
+      let n = 0;
+      RTCDataChannel.prototype.send = function (data) {
+        if (data instanceof ArrayBuffer && ++n === 5) {
+          const view = new Uint8Array(data);
+          view[0] ^= 0xff;
+        }
+        return send.call(this, data);
+      };
+    });
+
+    try {
+      const senderPage = await openApp(senderCtx, statics.origin, "sender-corrupt", diagnostics);
+      const receiverPage = await openApp(receiverCtx, statics.origin, "receiver-corrupt", diagnostics);
+      await pairAndStart(senderPage, receiverPage);
+      await receiverPage.waitForFunction(
+        () => document.body.innerText.includes("Transfer complete"),
+        undefined,
+        { timeout: 120_000 },
+      );
+
+      const status = await receiverPage.locator(".verify-status").innerText();
+      assert.match(
+        status,
+        /does not match/i,
+        `corruption went unreported - the checksum is decorative${failureContext()}`,
+      );
+    } finally {
+      await senderCtx.close();
+      await receiverCtx.close();
     }
   });
 

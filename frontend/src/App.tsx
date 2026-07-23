@@ -2,10 +2,14 @@ import { SendCard } from "./components/SendCard";
 import { ReceiveCard } from "./components/ReceiveCard";
 import { Explainer } from "./components/Explainer";
 import { LogoMark } from "./components/icons";
-import { supportsFileSystemAccess } from "./lib/env-support";
+import { canReceiveToDisk, canReceiveViaServiceWorker } from "./lib/env-support";
 
 export default function App() {
-  const compatible = supportsFileSystemAccess();
+  // Sending works in every browser. Receiving needs either the File System
+  // Access API (Chromium) or the Service Worker download fallback, so the
+  // banner only appears when neither is available - which is far rarer than
+  // the blanket "needs Chrome/Edge" message it replaces.
+  const canReceive = canReceiveToDisk() || canReceiveViaServiceWorker();
 
   return (
     <div className="relative min-h-dvh overflow-hidden">
@@ -40,10 +44,11 @@ export default function App() {
       </header>
 
       <main className="relative mx-auto flex w-full max-w-[400px] flex-col gap-4 px-4 py-10">
-        {!compatible && (
+        {!canReceive && (
           <div className="error">
-            ShareNow needs Chrome or Edge. The File System Access API isn’t available in this
-            browser, and it’s what lets large files stream to disk without filling memory.
+            This browser can send files, but can’t receive them — it supports neither the File
+            System Access API nor Service Worker downloads. Use Chrome, Edge, Firefox or Safari to
+            receive.
           </div>
         )}
 
@@ -57,7 +62,8 @@ export default function App() {
 
       <footer className="relative px-6 py-8">
         <p className="muted mx-auto max-w-[60ch] text-center leading-relaxed">
-          Both devices need to be online at the same time. Chrome and Edge only.
+          Both devices need to be online at the same time. Sending works in any browser; Chrome and
+          Edge additionally get resumable, choose-your-own-location downloads.
         </p>
       </footer>
     </div>

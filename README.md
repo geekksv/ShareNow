@@ -9,7 +9,7 @@
 [![Node](https://img.shields.io/badge/node-%E2%89%A520-3c873a)](https://nodejs.org)
 [![React](https://img.shields.io/badge/react-19-149eca)](https://react.dev)
 [![WebRTC](https://img.shields.io/badge/transport-WebRTC%20DataChannel-ff2d55)](https://developer.mozilla.org/docs/Web/API/RTCDataChannel)
-[![Tests](https://img.shields.io/badge/tests-20%20passing-2ea043)](#testing)
+[![Tests](https://img.shields.io/badge/tests-24%20passing-2ea043)](#testing)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
@@ -69,6 +69,12 @@ was ever kept.
   stopped at, rather than starting over.
 - **Honest connection reporting.** The UI tells you whether the path is direct or relayed, because
   a relayed path is slow and you deserve to know which one you got.
+- **Integrity verification.** Both sides hash the stream with SHA-256 in a worker and the receiver
+  reports **Verified** — or a loud mismatch if a byte changed in flight.
+- **Safety code.** Five digits derived from both DTLS fingerprints, shown on both devices. Matching
+  codes prove the browsers negotiated with each other and not through something in the middle.
+- **Survives a reload.** An interrupted transfer can be resumed after closing the tab, not just
+  after a dropped connection.
 - **Real cancellation semantics.** "The sender cancelled" and "the connection dropped" are
   distinguished and reported differently.
 - **Accidental-loss guards.** Refresh and tab-close prompt while a transfer is live; Cancel is
@@ -123,6 +129,13 @@ frontend/         React 19 + Vite + Tailwind v4
     buffered-channel.ts  control channel that can't drop early messages
     send-pipeline.ts     block reader, backpressure loop, chunking
     receive-pipeline.ts  write batching, resume, cancel handling
+    file-sink.ts         destination interface (resumable vs not)
+    fsa-sink.ts          File System Access writer - Chromium, resumable
+    sw-sink.ts           Service Worker download - Firefox/Safari
+    hasher.ts            streaming SHA-256 + DTLS safety code
+    pending-transfer.ts  IndexedDB checkpoint for resume across a reload
+  src/workers/           hash worker
+  public/sw.js           download Service Worker
   src/components/        UI cards, progress, explainer, dialogs
 
 tests/            signaling protocol tests + browser-to-browser E2E transfers
@@ -167,7 +180,7 @@ ceilings:
 
 The wire chunk size is read from `RTCSctpTransport.maxMessageSize` rather than hardcoded. Chrome
 negotiates 256 KiB; a fixed 16 KiB meant paying 16× the per-message overhead for cross-browser
-headroom this Chromium-only app never needed.
+headroom that only matters for browsers which cannot receive this way anyway.
 
 End to end, those two changes measured **15.2 MB/s → 31.5 MB/s** on identical hardware.
 
@@ -254,14 +267,28 @@ See [`tests/README.md`](tests/README.md) for what is real and what is stubbed.
 
 ## Browser support
 
-**Chrome and Edge only.**
+**Sending works in every modern browser. Receiving works in Chrome, Edge, Firefox and Safari** —
+with one difference that is worth understanding.
 
-The File System Access API is what lets both sides stream to and from disk without holding the
-file in memory, and it is Chromium-only. Other browsers get an explicit banner rather than a
-fallback that would quietly cap out after a few GB.
+| | Chrome / Edge | Firefox / Safari |
+|---|---|---|
+| Send | ✅ | ✅ |
+| Receive | ✅ | ✅ |
+| Choose where the file is saved | ✅ | ❌ goes to Downloads |
+| Resume an interrupted transfer | ✅ | ❌ |
 
-`streamsaver` was evaluated and rejected: an aborted download can never be reopened or appended
-to, which makes resume impossible, and it routes every download through a third-party iframe.
+The difference is the **File System Access API**, which is Chromium-only. It is the only way for a
+page to write into a real file at a byte offset, and `seek()` is what makes resume possible at
+all — a partial file has to be reopened and continued.
+
+Without it, the receive path streams into an ordinary browser download through a Service Worker
+this repo ships (`frontend/public/sw.js`). That handles any file size without buffering in memory,
+but a download cannot be reopened once it ends, so there is nothing to resume into. The receive
+card says so rather than letting anyone discover it an hour in.
+
+`streamsaver` does the same thing but loads its worker from a third-party origin, which would put
+someone else's domain in the control plane of every download — untenable for an app whose premise
+is that no third party touches your file. Hence the in-repo worker.
 
 ---
 
@@ -274,13 +301,20 @@ Stated plainly, because each is a deliberate trade-off rather than an oversight:
 - **The save dialog cannot be skipped.** `startIn: "downloads"` opens it at the Downloads folder
   so saving is one click, but the File System Access API has no unprompted write to Downloads —
   that is a browser security boundary.
-- **Resume does not survive a page reload**, only a dropped connection.
+- **Resume is Chromium-only** (see Browser support). On Firefox and Safari an interrupted transfer
+  has to start over.
 - **Throughput is bounded by the slower peer's upload speed.** Roughly 48 Mbps up is needed to
   sustain 5–6 MB/s; the application-side ceilings have been removed, but no code can raise a
   network's.
 - **One file per transfer.** Multi-file and folder support is not implemented yet.
 
 ---
+
+## Deploying
+
+See [`DEPLOY.md`](DEPLOY.md) for step-by-step free hosting — Cloudflare Pages for the frontend,
+Render's free tier for the signaling server, no credit card required. The repo includes a
+`render.yaml` blueprint.
 
 ## License
 

@@ -33,7 +33,11 @@ export type ControlMessage =
   | { type: "receiver-ready"; transferId: string }
   // Sent instead of `receiver-ready` when the receiver already holds part of
   // the file and wants the sender to skip ahead. See send-pipeline.ts.
-  | { type: "resume-request"; transferId: string; fromOffset: number };
+  | { type: "resume-request"; transferId: string; fromOffset: number }
+  // Sent after the last chunk. The receiver compares it against its own
+  // running digest, so a silently corrupted transfer reports a mismatch
+  // instead of success.
+  | { type: "file-digest"; transferId: string; sha256: string };
 
 /**
  * Conservative floor for a single SCTP message, used only when the connection

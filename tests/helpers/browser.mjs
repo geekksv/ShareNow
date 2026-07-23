@@ -52,6 +52,37 @@ export async function instrumentPeerConnections(context) {
 }
 
 /**
+ * The same deterministic xorshift32 payload the sender stub generates, but
+ * built in Node.
+ *
+ * Kept next to the in-page version deliberately: the two must stay identical
+ * or a test that feeds bytes in from outside the page can't compare hashes
+ * against one that generates them inside it.
+ */
+export function makePayload(len, seed = 0x5a17c0de) {
+  const out = Buffer.allocUnsafe(len);
+  let s = seed >>> 0;
+  for (let i = 0; i < len; i++) {
+    s ^= s << 13; s >>>= 0;
+    s ^= s >>> 17;
+    s ^= s << 5;  s >>>= 0;
+    out[i] = s & 0xff;
+  }
+  return out;
+}
+
+/**
+ * Strips the File System Access API from a context, so the page sees what
+ * Firefox and Safari see.
+ */
+export async function withoutFileSystemAccess(context) {
+  await context.addInitScript(() => {
+    delete window.showOpenFilePicker;
+    delete window.showSaveFilePicker;
+  });
+}
+
+/**
  * Records the size of every DataChannel message the page sends.
  *
  * This is the throughput regression guard, expressed as a fact rather than a

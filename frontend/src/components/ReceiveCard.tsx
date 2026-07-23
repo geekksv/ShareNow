@@ -4,7 +4,19 @@ import { loadConfig } from "../lib/config";
 import { SignalingClient } from "../lib/signaling-client";
 import { WebRtcTransport, type ConnectionKind } from "../lib/webrtc-transport";
 import { receiveFile, TransferInterrupted, type TransferMeta } from "../lib/receive-pipeline";
+import type { FileSink, SinkRequest } from "../lib/file-sink";
+import { FsaSink } from "../lib/fsa-sink";
+import { ServiceWorkerSink } from "../lib/sw-sink";
+import { canReceiveToDisk, canReceiveViaServiceWorker } from "../lib/env-support";
 import { TransferCancelled } from "../lib/send-pipeline";
+import { StreamingHasher } from "../lib/hasher";
+import {
+  clearPending,
+  ensureWritable,
+  loadPending,
+  savePending,
+  type PendingTransfer,
+} from "../lib/pending-transfer";
 import { useTransferProgress, formatBytes } from "../lib/use-transfer-progress";
 import { useUnloadGuard } from "../lib/use-unload-guard";
 import { TransferProgress } from "./TransferProgress";
@@ -51,6 +63,9 @@ export function ReceiveCard() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [connectionKind, setConnectionKind] = useState<ConnectionKind>("unknown");
   const [confirmingCancel, setConfirmingCancel] = useState(false);
+  const [safety, setSafety] = useState<string | null>(null);
+  const [verified, setVerified] = useState<"ok" | "mismatch" | "unverified" | null>(null);
+  const [pending, setPending] = useState<PendingTransfer | null>(null);
 
   const { snapshot, report, reset, start, stop } = useTransferProgress();
 
@@ -61,10 +76,27 @@ export function ReceiveCard() {
   const pendingRef = useRef(false);
   // Survives across reconnects: the handle is what makes it possible to reopen
   // the same file and append, instead of starting a second download.
-  const resumeRef = useRef<{ fromOffset: number; handle: FileSystemFileHandle } | null>(null);
+  const resumeRef = useRef<{ fromOffset: number; sink: FileSink } | null>(null);
+  const hasherRef = useRef<StreamingHasher | null>(null);
+  // A resumed transfer only re-receives the tail, so a running hash would
+  // describe part of the file. Verification is skipped rather than reported
+  // wrongly.
+  const resumedRef = useRef(false);
+  // Checkpoint state for surviving a reload. Throttled to a couple of seconds
+  // - persisting per batch would mean an IndexedDB write every few MB for no
+  // extra safety.
+  const checkpointRef = useRef<{
+    sink: FileSink | null;
+    handle: FileSystemFileHandle;
+    meta: TransferMeta;
+    at: number;
+  } | null>(null);
+  // Set only by the reload-resume flow, which carries a handle rather than a
+  // live sink.
+  const reloadResumeRef = useRef<{ fromOffset: number; handle: FileSystemFileHandle } | null>(null);
   // Parked resolver for the manual save-location prompt (see requestDestination).
   const destinationRef = useRef<{
-    resolve: (handle: FileSystemFileHandle) => void;
+    resolve: (sink: FileSink) => void;
     reject: (reason: unknown) => void;
   } | null>(null);
 
@@ -115,10 +147,81 @@ export function ReceiveCard() {
     };
   }, []);
 
+  useEffect(() => {
+    void loadPending().then(setPending);
+  }, []);
+
   const fail = useCallback((message: string) => {
     setPhase("error");
     setErrorMessage(message);
   }, []);
+
+  /**
+   * Records how far the file has genuinely been written, so a reload can pick
+   * it back up.
+   *
+   * Only for resumable sinks - persisting a Service Worker download would
+   * offer a resume that cannot exist. Throttled to two seconds: the value it
+   * stores is already conservative (committed bytes, not received), so writing
+   * it more often buys nothing.
+   */
+  const checkpoint = useCallback((bytesWritten: number) => {
+    const state = checkpointRef.current;
+    if (!state || (state.sink && !state.sink.resumable)) return;
+    const now = Date.now();
+    if (now - state.at < 2_000) return;
+    state.at = now;
+
+    void savePending({
+      transferId: state.meta.transferId,
+      code: codeRef.current,
+      fileName: state.meta.fileName,
+      fileSize: state.meta.fileSize,
+      bytesWritten,
+      handle: state.handle,
+    });
+  }, []);
+
+  /**
+   * Continue a transfer that a reload interrupted.
+   *
+   * The click is load-bearing: Chrome drops write permission for a stored
+   * handle when the page unloads and will only re-prompt during user
+   * activation, so this cannot happen automatically on load.
+   */
+  const resumePending = useCallback(async () => {
+    if (!pending) return;
+    if (!(await ensureWritable(pending.handle))) {
+      setErrorMessage("Permission to write that file was declined.");
+      return;
+    }
+
+    // Deliberately not opened here. runAttempt opens exactly one writable for
+    // the attempt; opening a second on the same file makes Chrome refuse the
+    // write outright.
+    reloadResumeRef.current = { fromOffset: pending.bytesWritten, handle: pending.handle };
+    resumedRef.current = true;
+    checkpointRef.current = {
+      sink: null,
+      handle: pending.handle,
+      meta: {
+        transferId: pending.transferId,
+        fileName: pending.fileName,
+        fileSize: pending.fileSize,
+      },
+      at: Date.now(),
+    };
+    setMeta({
+      transferId: pending.transferId,
+      fileName: pending.fileName,
+      fileSize: pending.fileSize,
+    });
+    reset(pending.fileSize);
+    report(pending.bytesWritten, pending.fileSize);
+    setPending(null);
+    setCodeInput(pending.code);
+    await connectRef.current?.(pending.code);
+  }, [pending, report, reset]);
 
   /**
    * Opens the save dialog, falling back to an explicit button when the browser
@@ -132,20 +235,36 @@ export function ReceiveCard() {
    * activation. The sender is blocked on our ack throughout, so nothing is
    * lost while the user decides.
    */
-  const requestDestination = useCallback(
-    async (incoming: TransferMeta): Promise<FileSystemFileHandle> => {
-      setMeta(incoming);
-      reset(incoming.fileSize);
+  const requestSink = useCallback(
+    async (request: SinkRequest): Promise<FileSink> => {
+      setMeta({ transferId: "", fileName: request.fileName, fileSize: request.fileSize });
+      reset(request.fileSize);
       setPhase("transferring");
       start();
 
+      // No File System Access API: stream into a browser download instead.
+      // Lands in Downloads and cannot be resumed, which the UI states rather
+      // than letting the user discover it after an hour.
+      if (!canReceiveToDisk()) {
+        return ServiceWorkerSink.open(request);
+      }
+
       try {
-        return await window.showSaveFilePicker!(savePickerOptions(incoming.fileName));
+        const sink = await FsaSink.create(
+          await window.showSaveFilePicker!(savePickerOptions(request.fileName)),
+        );
+        checkpointRef.current = {
+          sink,
+          handle: sink.handle,
+          meta: { transferId: "", fileName: request.fileName, fileSize: request.fileSize },
+          at: 0,
+        };
+        return sink;
       } catch (err) {
         // A genuine cancel should end the transfer, not re-prompt forever.
         if (err instanceof DOMException && err.name === "AbortError") throw err;
 
-        return await new Promise<FileSystemFileHandle>((resolve, reject) => {
+        return await new Promise<FileSink>((resolve, reject) => {
           destinationRef.current = { resolve, reject };
           setPhase("needs-destination");
         });
@@ -161,7 +280,7 @@ export function ReceiveCard() {
       const handle = await window.showSaveFilePicker!(savePickerOptions(meta.fileName));
       destinationRef.current = null;
       setPhase("transferring");
-      parked.resolve(handle);
+      parked.resolve(await FsaSink.create(handle));
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return; // let them retry
       destinationRef.current = null;
@@ -191,14 +310,50 @@ export function ReceiveCard() {
       const { control, data } = await transport.connect();
 
       void transport.getConnectionKind().then(setConnectionKind);
+      void transport.getSafetyCode().then(setSafety);
 
-      await receiveFile(
+      // abort() closed the previous writable to commit what had arrived, so a
+      // continuation needs a freshly reopened one positioned at the offset.
+      const pendingResume = resumeRef.current;
+      const afterReload = reloadResumeRef.current;
+      const resume = pendingResume
+        ? {
+            fromOffset: pendingResume.fromOffset,
+            sink: await pendingResume.sink.reopen!(pendingResume.fromOffset),
+          }
+        : afterReload
+          ? {
+              fromOffset: afterReload.fromOffset,
+              sink: await FsaSink.resume(afterReload.handle, afterReload.fromOffset),
+            }
+          : undefined;
+      reloadResumeRef.current = null;
+
+      if (resume) resumedRef.current = true;
+      hasherRef.current?.close();
+      const hasher = new StreamingHasher();
+      hasherRef.current = hasher;
+
+      const expected = await receiveFile(
         control,
         data,
-        requestDestination,
-        (progress) => report(progress.receivedBytes, progress.totalBytes),
-        resumeRef.current ? { resume: resumeRef.current } : {},
+        requestSink,
+        (progress) => {
+          report(progress.receivedBytes, progress.totalBytes);
+          checkpoint(progress.receivedBytes);
+        },
+        { ...(resume ? { resume } : {}), onBytes: (chunk) => hasher.update(chunk) },
       );
+
+      if (resumedRef.current || !expected) {
+        setVerified("unverified");
+      } else {
+        setVerified((await hasher.digest()) === expected ? "ok" : "mismatch");
+      }
+      hasher.close();
+      hasherRef.current = null;
+      checkpointRef.current = null;
+      void clearPending();
 
       stop();
       resumeRef.current = null;
@@ -217,15 +372,28 @@ export function ReceiveCard() {
             : "You cancelled the transfer.",
         );
       } else if (err instanceof TransferInterrupted) {
-        // Bytes already on disk were committed by the pipeline before this
-        // threw. Hold them and pull the pair back together.
-        resumeRef.current = { fromOffset: err.bytesWritten, handle: err.handle };
-        setMeta(err.meta);
-        setPhase("reconnecting");
-        // The receiver drives the retry because it owns the resume offset. The
-        // delay lets the sender finish unwinding its own failed attempt first,
-        // so the `paired` that follows isn't swallowed as a duplicate.
-        setTimeout(() => signalingRef.current?.rejoin(), RECONNECT_DELAY_MS);
+        if (!err.sink.resumable) {
+          // A browser download cannot be reopened or appended to once it ends,
+          // so there is nothing to continue into. Say that plainly instead of
+          // promising a reconnect that can never finish the file.
+          transportRef.current?.close();
+          transportRef.current = null;
+          resumeRef.current = null;
+          fail(
+            "Connection lost. This browser can't resume a partial download — " +
+              "ask the sender to start again.",
+          );
+        } else {
+          // Bytes already on disk were committed by the pipeline before this
+          // threw. Hold them and pull the pair back together.
+          resumeRef.current = { fromOffset: err.bytesWritten, sink: err.sink };
+          setMeta(err.meta);
+          setPhase("reconnecting");
+          // The receiver drives the retry because it owns the resume offset.
+          // The delay lets the sender finish unwinding its own failed attempt
+          // first, so the `paired` that follows isn't swallowed as a duplicate.
+          setTimeout(() => signalingRef.current?.rejoin(), RECONNECT_DELAY_MS);
+        }
       } else if (err instanceof DOMException && err.name === "AbortError") {
         transportRef.current?.close();
         transportRef.current = null;
@@ -242,7 +410,7 @@ export function ReceiveCard() {
         void runAttemptRef.current?.();
       }
     }
-  }, [fail, report, requestDestination, stop]);
+  }, [checkpoint, fail, report, requestSink, stop]);
 
   // Lets the finally block above re-enter without runAttempt depending on itself.
   const runAttemptRef = useRef<(() => Promise<void>) | null>(null);
@@ -257,8 +425,11 @@ export function ReceiveCard() {
       setErrorMessage("Enter the 6-digit key shown on the sending device.");
       return;
     }
-    if (!window.showSaveFilePicker) {
-      fail("This browser doesn't support the File System Access API.");
+    // Either receive path will do. Gating on the File System Access API alone
+    // would reject Firefox and Safari before the Service Worker fallback ever
+    // got a chance to open.
+    if (!canReceiveToDisk() && !canReceiveViaServiceWorker()) {
+      fail("This browser can't receive files — try Chrome, Edge, Firefox or Safari.");
       return;
     }
 
@@ -310,6 +481,11 @@ export function ReceiveCard() {
     setMeta(null);
     setErrorMessage(null);
     setConnectionKind("unknown");
+    setSafety(null);
+    setVerified(null);
+    resumedRef.current = false;
+    hasherRef.current?.close();
+    hasherRef.current = null;
     reset(0);
     setPhase("idle");
   }, [reset]);
@@ -358,6 +534,39 @@ export function ReceiveCard() {
               </button>
             </div>
             {errorMessage && <p className="error mt-3">{errorMessage}</p>}
+
+            {/* A transfer the last page load didn't finish. */}
+            {pending && (
+              <div className="resume-prompt mt-4 rounded-lg border border-accent/30 bg-accent/5 p-3.5">
+                <p className="text-[13px] font-semibold text-ink">Unfinished transfer</p>
+                <p className="muted mt-1">
+                  {pending.fileName} — {formatBytes(pending.bytesWritten)} of{" "}
+                  {formatBytes(pending.fileSize)} already saved.
+                </p>
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    className="btn-accent flex-1"
+                    onClick={() => void resumePending()}
+                  >
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    className="cursor-pointer rounded-md px-4 text-[14px] text-muted hover:text-subtle"
+                    onClick={() => {
+                      void clearPending();
+                      setPending(null);
+                    }}
+                  >
+                    Discard
+                  </button>
+                </div>
+                <p className="muted mt-2 text-[11px]">
+                  The sender must still have their tab open on the same key.
+                </p>
+              </div>
+            )}
           </motion.div>
         )}
 
@@ -392,7 +601,7 @@ export function ReceiveCard() {
               </button>
             </div>
 
-            <ConnectionBadge kind={connectionKind} />
+            <ConnectionBadge kind={connectionKind} safety={safety} />
 
             <TransferProgress fileName={meta?.fileName ?? ""} snapshot={snapshot} />
 
@@ -408,6 +617,28 @@ export function ReceiveCard() {
           <motion.div key="done" {...fade} className="flex flex-col gap-4">
             <h2 className="card-title">Transfer complete</h2>
             <p className="muted">Saved as “{meta?.fileName}”.</p>
+
+            {/*
+              A hash mismatch is the one outcome that must not be quiet: the
+              file looks finished and opens, it just isn't what was sent.
+            */}
+            {verified === "ok" && (
+              <p className="verify-status text-[13px] font-semibold text-emerald-600">
+                ✓ Verified — SHA-256 matches the sender
+              </p>
+            )}
+            {verified === "mismatch" && (
+              <p className="verify-status error">
+                ⚠ The file does not match the sender’s checksum. It arrived corrupted — ask them to
+                send it again.
+              </p>
+            )}
+            {verified === "unverified" && (
+              <p className="verify-status muted">
+                Checksum not verified (the transfer resumed part-way).
+              </p>
+            )}
+
             <button type="button" className="btn-accent" onClick={resetAll}>
               Receive another
             </button>

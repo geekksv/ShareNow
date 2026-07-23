@@ -25,6 +25,10 @@ export interface SendOptions {
   /** Negotiated SCTP limit, from WebRtcTransport.maxMessageSize. */
   maxMessageSize?: number | null;
   abortSignal?: AbortSignal;
+  /** Fed every byte as it is read, for end-to-end integrity verification. */
+  onBytes?: (chunk: Uint8Array) => void;
+  /** Resolves to the whole-file digest once sending finishes. */
+  digest?: () => Promise<string>;
 }
 
 /**
@@ -57,7 +61,7 @@ export async function sendFile(
   onProgress: (progress: SendProgress) => void,
   options: SendOptions = {},
 ): Promise<void> {
-  const { maxMessageSize, abortSignal } = options;
+  const { maxMessageSize, abortSignal, onBytes, digest } = options;
   const chunkSize = pickChunkSize(maxMessageSize);
 
   data.bufferedAmountLowThreshold = LOW_WATER_MARK;
@@ -133,13 +137,22 @@ export async function sendFile(
         const end = Math.min(offset + chunkSize, block.byteLength);
         // slice() copies, which matters: send() is asynchronous underneath and
         // a subarray view would alias a buffer we are about to reuse.
-        data.send(block.slice(offset, end).buffer);
+        const piece = block.slice(offset, end);
+        onBytes?.(piece);
+        data.send(piece.buffer);
 
         sentBytes += end - offset;
         onProgress({ sentBytes, totalBytes: file.size });
       }
 
       blockStart = nextStart;
+    }
+
+    // Digest first, sentinel last. The receiver needs the expected hash in
+    // hand before completion fires, and the sentinel must stay the final
+    // thing on this channel.
+    if (digest) {
+      control.send({ type: "file-digest", transferId, sha256: await digest() });
     }
 
     // On the data channel, not control - see TRANSFER_COMPLETE_SENTINEL.

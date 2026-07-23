@@ -1,0 +1,22 @@
+# Render Blueprint for the ShareNow signaling server.
+#
+# Deploys the backend only. The frontend goes to a static host (see DEPLOY.md),
+# because a static site is always-on and free, whereas this service sleeps on
+# the free tier - and you do not want the page itself waiting on a cold start.
+services:
+  - type: web
+    name: sharenow-signaling
+    runtime: node
+    plan: free
+    # Install only the backend's dependencies; the frontend is built elsewhere.
+    buildCommand: npm --prefix backend ci
+    startCommand: node backend/server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      # Set this to your deployed frontend origin after the first deploy, e.g.
+      # https://sharenow.pages.dev - leaving it unset allows any origin, which
+      # is fine locally and wrong in production.
+      - key: ALLOWED_ORIGINS
+        sync: false

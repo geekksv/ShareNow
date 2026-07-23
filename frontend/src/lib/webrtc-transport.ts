@@ -1,5 +1,6 @@
 import type { CancelInfo, PeerRole, SignalKind } from "./protocol";
 import { encodeCancel } from "./protocol";
+import { safetyCode } from "./hasher";
 import type { SignalingClient } from "./signaling-client";
 import { BufferedControlChannel } from "./buffered-channel";
 
@@ -92,6 +93,14 @@ export class WebRtcTransport {
    */
   get maxMessageSize(): number | null {
     return this.pc.sctp?.maxMessageSize ?? null;
+  }
+
+  /**
+   * Short code derived from both DTLS fingerprints, for out-of-band
+   * comparison. See safetyCode() for why this is worth showing.
+   */
+  getSafetyCode(): Promise<string | null> {
+    return safetyCode(this.pc);
   }
 
   /**

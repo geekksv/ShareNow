@@ -3,9 +3,11 @@ import { useDropzone } from "react-dropzone";
 import { QRCodeSVG } from "qrcode.react";
 import { AnimatePresence, motion } from "framer-motion";
 import { loadConfig } from "../lib/config";
+import { hasOpenFilePicker } from "../lib/env-support";
 import { SignalingClient } from "../lib/signaling-client";
 import { WebRtcTransport, type ConnectionKind } from "../lib/webrtc-transport";
 import { sendFile, TransferCancelled } from "../lib/send-pipeline";
+import { StreamingHasher } from "../lib/hasher";
 import { useTransferProgress, formatBytes } from "../lib/use-transfer-progress";
 import { useUnloadGuard } from "../lib/use-unload-guard";
 import { TransferProgress } from "./TransferProgress";
@@ -142,6 +144,7 @@ export function SendCard() {
   const [now, setNow] = useState(() => Date.now());
   const [copied, setCopied] = useState(false);
   const [connectionKind, setConnectionKind] = useState<ConnectionKind>("unknown");
+  const [safety, setSafety] = useState<string | null>(null);
   const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [linkToken, setLinkToken] = useState<string | null>(null);
   const [mode, setMode] = useState<Mode>("direct");
@@ -166,6 +169,7 @@ export function SendCard() {
   // Set when *this* side initiates the stop, so the resulting AbortError isn't
   // mistaken for a network fault.
   const cancelledByUsRef = useRef(false);
+  const hasherRef = useRef<StreamingHasher | null>(null);
 
   // Drives the "Expires in mm:ss" countdown while a code is on screen.
   useEffect(() => {
@@ -214,6 +218,14 @@ export function SendCard() {
       // of an unexplained low transfer rate, and the badge used to claim
       // "Direct connection" without ever checking.
       void transport.getConnectionKind().then(setConnectionKind);
+      void transport.getSafetyCode().then(setSafety);
+
+      // Fresh hasher per attempt. A resumed attempt re-reads only the tail,
+      // so its digest would describe part of the file - the receiver is told
+      // as much and skips verification in that case.
+      hasherRef.current?.close();
+      const hasher = new StreamingHasher();
+      hasherRef.current = hasher;
 
       abortRef.current = new AbortController();
       await sendFile(
@@ -225,7 +237,12 @@ export function SendCard() {
           if (progress.sentBytes > 0) sentAnythingRef.current = true;
           report(progress.sentBytes, progress.totalBytes);
         },
-        { maxMessageSize: transport.maxMessageSize, abortSignal: abortRef.current.signal },
+        {
+          maxMessageSize: transport.maxMessageSize,
+          abortSignal: abortRef.current.signal,
+          onBytes: (chunk) => hasher.update(chunk),
+          digest: () => hasher.digest(),
+        },
       );
 
       stop();
@@ -328,18 +345,24 @@ export function SendCard() {
     }
   }, [fail, runAttempt]);
 
+  /**
+   * Sending only ever needed a `File`, and every browser can produce one.
+   * Chromium's picker is used when present purely because it is nicer; the
+   * dropzone's plain file input is the universal path and is what lets
+   * Firefox and Safari send at all.
+   */
   const chooseFile = useCallback(async () => {
-    if (!window.showOpenFilePicker) {
-      fail("This browser doesn't support the File System Access API.");
+    if (!hasOpenFilePicker()) {
+      openFileDialogRef.current?.();
       return;
     }
     try {
-      const [handle] = await window.showOpenFilePicker();
+      const [handle] = await window.showOpenFilePicker!();
       stageFile(await handle.getFile());
     } catch {
       // User cancelled the picker - not an error worth surfacing.
     }
-  }, [fail, stageFile]);
+  }, [stageFile]);
 
   const onDrop = useCallback(
     (accepted: File[]) => {
@@ -348,14 +371,23 @@ export function SendCard() {
     [stageFile],
   );
 
-  // noClick/noKeyboard: the visible button drives selection via
-  // showOpenFilePicker, so the dropzone only needs to handle actual drops.
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
+  // `open` is the fallback file dialog for browsers without
+  // showOpenFilePicker. useFsAccessApi is off so react-dropzone doesn't try
+  // the Chromium picker itself and re-introduce the same gap.
+  // noClick stays on: the card is large, and a stray click anywhere on it
+  // popping a file dialog is hostile.
+  const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
     onDrop,
     multiple: false,
     noClick: true,
     noKeyboard: true,
+    useFsAccessApi: false,
   });
+
+  // Held in a ref so chooseFile doesn't need `open` as a dependency, which
+  // would re-create it on every render.
+  const openFileDialogRef = useRef<(() => void) | null>(null);
+  openFileDialogRef.current = open;
 
   /**
    * Announces the stop on the control channel *before* closing anything.
@@ -392,6 +424,9 @@ export function SendCard() {
     setExpiresAt(null);
     setErrorMessage(null);
     setConnectionKind("unknown");
+    setSafety(null);
+    hasherRef.current?.close();
+    hasherRef.current = null;
     cancelledByUsRef.current = false;
     reset(0);
     setPhase("idle");
@@ -612,7 +647,7 @@ export function SendCard() {
               </button>
             </div>
 
-            <ConnectionBadge kind={connectionKind} />
+            <ConnectionBadge kind={connectionKind} safety={safety} />
 
             <TransferProgress fileName={file?.name ?? ""} snapshot={snapshot} />
 
