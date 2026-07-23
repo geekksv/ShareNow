@@ -11,7 +11,7 @@ import { useUnloadGuard } from "../lib/use-unload-guard";
 import { TransferProgress } from "./TransferProgress";
 import { ConnectionBadge } from "./ConnectionBadge";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { BackIcon, LinkIcon, MailIcon, PlusIcon, SendIcon } from "./icons";
+import { BackIcon, LinkIcon, PlusIcon, SendIcon } from "./icons";
 
 type Phase =
   | "idle"
@@ -24,12 +24,114 @@ type Phase =
   | "done"
   | "error";
 
+/** Direct = lead with the typed key. Link = lead with a shareable URL. */
+type Mode = "direct" | "link";
+
 const fade = {
   initial: { opacity: 0, y: 6 },
   animate: { opacity: 1, y: 0 },
   exit: { opacity: 0, y: -6 },
   transition: { duration: 0.18 },
 };
+
+function ModeTab({
+  active,
+  onClick,
+  icon,
+  label,
+}: {
+  active: boolean;
+  onClick: () => void;
+  icon: React.ReactNode;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-pressed={active}
+      className={`flex cursor-pointer items-center justify-center gap-1.5 rounded-md py-2.5 text-[13px] font-semibold transition-colors ${
+        active ? "bg-white text-ink shadow-sm" : "text-muted hover:text-subtle"
+      }`}
+    >
+      {icon}
+      {label}
+    </button>
+  );
+}
+
+/**
+ * The share link, presented as the primary action.
+ *
+ * Uses the native share sheet where the browser offers one - on a phone that
+ * is the difference between "copy this, now go find WhatsApp" and one tap -
+ * and falls back to copy-to-clipboard everywhere else.
+ */
+function ShareLinkPanel({
+  url,
+  compact = false,
+  onSwitch,
+}: {
+  url: string;
+  compact?: boolean;
+  onSwitch?: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const canShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
+
+  const copy = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Clipboard blocked - the URL is on screen to select manually.
+    }
+  }, [url]);
+
+  const share = useCallback(async () => {
+    try {
+      await navigator.share({ title: "ShareNow", text: "I'm sending you a file", url });
+    } catch {
+      // Dismissed, or no share target picked. Not an error.
+    }
+  }, [url]);
+
+  if (compact) {
+    return (
+      <button type="button" className="linkish underline-offset-2 hover:underline" onClick={onSwitch}>
+        or send a link instead
+      </button>
+    );
+  }
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      <div className="flex items-center gap-2 rounded-lg border border-hairline bg-field px-3.5 py-3">
+        <LinkIcon className="h-4 w-4 shrink-0 text-accent" />
+        {/* Stable hook for tests, and it keeps the URL selectable by hand. */}
+        <span className="share-link min-w-0 flex-1 truncate font-mono text-[13px] text-subtle">
+          {url.replace(/^https?:\/\//, "")}
+        </span>
+      </div>
+
+      <div className="flex gap-2">
+        <button type="button" className="btn-accent flex-1" onClick={() => void copy()}>
+          {copied ? "Copied ✓" : "Copy link"}
+        </button>
+        {canShare && (
+          <button
+            type="button"
+            className="cursor-pointer rounded-md border border-hairline bg-white px-4 text-[14px] font-semibold text-subtle transition-colors hover:border-slate-300"
+            onClick={() => void share()}
+          >
+            Share
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export function SendCard() {
   const [phase, setPhase] = useState<Phase>("idle");
@@ -42,7 +144,7 @@ export function SendCard() {
   const [connectionKind, setConnectionKind] = useState<ConnectionKind>("unknown");
   const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [linkToken, setLinkToken] = useState<string | null>(null);
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [mode, setMode] = useState<Mode>("direct");
 
   const { snapshot, report, reset, start, stop } = useTransferProgress();
 
@@ -286,6 +388,7 @@ export function SendCard() {
     setFile(null);
     setCode(null);
     setLinkToken(null);
+    setMode("direct");
     setExpiresAt(null);
     setErrorMessage(null);
     setConnectionKind("unknown");
@@ -311,17 +414,6 @@ export function SendCard() {
       // Clipboard permission denied - the code is on screen regardless.
     }
   }, [code]);
-
-  const copyLink = useCallback(async () => {
-    if (!linkToken) return;
-    try {
-      await navigator.clipboard.writeText(`${window.location.origin}/${linkToken}`);
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 1500);
-    } catch {
-      // Clipboard permission denied - the link is on screen regardless.
-    }
-  }, [linkToken]);
 
   // Path-based, e.g. https://host/k7m2npq4r - short enough to paste anywhere
   // and, unlike the 6-digit key, large enough that a leaked-link guess attack
@@ -394,27 +486,33 @@ export function SendCard() {
               </div>
             </div>
 
-            {/* Direct is the only mode this app implements - link and email
-                would both require the server to hold file data, which is
-                exactly what the architecture rules out. Shown disabled rather
-                than hidden so the tab row matches the reference. */}
-            <div className="grid grid-cols-3 gap-2">
-              <span className="flex items-center justify-center gap-1.5 rounded-md bg-field py-2.5 text-[13px] font-semibold text-ink">
-                <SendIcon className="h-4 w-4" /> Direct
-              </span>
-              <span
-                className="flex cursor-not-allowed items-center justify-center gap-1.5 rounded-md py-2.5 text-[13px] text-muted"
-                title="Not available - a link would require storing the file on a server"
-              >
-                <LinkIcon className="h-4 w-4" /> Link
-              </span>
-              <span
-                className="flex cursor-not-allowed items-center justify-center gap-1.5 rounded-md py-2.5 text-[13px] text-muted"
-                title="Not available - email would require storing the file on a server"
-              >
-                <MailIcon className="h-4 w-4" /> Email
-              </span>
+            {/*
+              Two real modes, both peer-to-peer - they differ only in what the
+              waiting screen leads with. Email is deliberately absent rather
+              than shown disabled: delivering a file by email would mean the
+              server holding it, which is the one thing this architecture rules
+              out, so a greyed-out tab would only advertise something that can
+              never exist here.
+            */}
+            <div className="grid grid-cols-2 gap-2 rounded-lg bg-field p-1">
+              <ModeTab
+                active={mode === "direct"}
+                onClick={() => setMode("direct")}
+                icon={<SendIcon className="h-4 w-4" />}
+                label="Direct"
+              />
+              <ModeTab
+                active={mode === "link"}
+                onClick={() => setMode("link")}
+                icon={<LinkIcon className="h-4 w-4" />}
+                label="Link"
+              />
             </div>
+            <p className="muted -mt-2 text-center">
+              {mode === "direct"
+                ? "They type a 6-digit key on the other device."
+                : "Send them a link — one tap and the transfer starts."}
+            </p>
 
             <button type="button" className="btn-accent" onClick={() => void beginTransfer()}>
               Send
@@ -437,7 +535,11 @@ export function SendCard() {
                 <h2 className="card-title">
                   {phase === "connecting" ? "Connecting…" : "Waiting…"}
                 </h2>
-                <p className="muted mt-1">Enter the 6-digit key on the receiving device</p>
+                <p className="muted mt-1">
+                  {mode === "link"
+                    ? "Send them this link to start the transfer"
+                    : "Enter the 6-digit key on the receiving device"}
+                </p>
                 {expiryLabel && (
                   <p className="muted mt-0.5">
                     Expires in <span className="font-semibold text-accent">{expiryLabel}</span>
@@ -446,33 +548,54 @@ export function SendCard() {
               </div>
             </div>
 
-            {/* textContent of .code is exactly the six digits. */}
-            <div className="code">
-              {(code ?? "······").split("").map((digit, i) => (
-                <span key={i} className="code-digit">
-                  {digit}
-                </span>
-              ))}
-            </div>
-
-            {code && shareUrl && (
-              <div className="flex flex-col items-center gap-3">
-                <QRCodeSVG value={shareUrl} size={148} />
-
-                <div className="w-full rounded-md bg-field px-3 py-2.5">
-                  <p className="truncate text-center font-mono text-[12px] text-subtle">
-                    {shareUrl.replace(/^https?:\/\//, "")}
-                  </p>
+            {/*
+              Both modes show the key and the link - they are two doors into the
+              same room, and hiding one would just make people ask where it
+              went. The mode only decides which one leads.
+              The .code element's textContent is exactly the six digits.
+            */}
+            {mode === "direct" ? (
+              <>
+                <div className="code">
+                  {(code ?? "······").split("").map((digit, i) => (
+                    <span key={i} className="code-digit">
+                      {digit}
+                    </span>
+                  ))}
                 </div>
-
-                <div className="flex gap-4">
-                  <button type="button" className="linkish" onClick={copyLink}>
-                    {copiedLink ? "Link copied" : "Copy link"}
-                  </button>
+                {code && (
                   <button type="button" className="linkish" onClick={copyCode}>
                     {copied ? "Key copied" : "Copy key"}
                   </button>
+                )}
+                {shareUrl && <ShareLinkPanel url={shareUrl} compact onSwitch={() => setMode("link")} />}
+              </>
+            ) : (
+              <>
+                {shareUrl ? (
+                  <ShareLinkPanel url={shareUrl} />
+                ) : (
+                  <p className="muted text-center">Generating link…</p>
+                )}
+                <div className="flex flex-col items-center gap-1.5">
+                  <p className="muted">or have them type this key</p>
+                  <div className="code w-full">
+                    {(code ?? "······").split("").map((digit, i) => (
+                      <span key={i} className="code-digit !py-2 !text-[19px]">
+                        {digit}
+                      </span>
+                    ))}
+                  </div>
                 </div>
+              </>
+            )}
+
+            {code && shareUrl && mode === "link" && (
+              <div className="flex flex-col items-center gap-3">
+                <div className="rounded-xl bg-white p-3 shadow-sm ring-1 ring-hairline">
+                  <QRCodeSVG value={shareUrl} size={132} />
+                </div>
+                <p className="muted">or scan this on a phone</p>
               </div>
             )}
           </motion.div>

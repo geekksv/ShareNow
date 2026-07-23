@@ -59,8 +59,11 @@ was ever kept.
 
 - **Unlimited file size.** Both sides stream to and from disk; neither ever holds more than a few
   MB in memory, so a 100 GB transfer uses about as much RAM as a 100 MB one.
-- **Two ways to pair.** A 6-digit key to read aloud, or a 9-character share link that connects the
-  recipient with nothing to type.
+- **Two ways to pair.** *Direct* leads with a 6-digit key to read aloud; *Link* leads with a
+  9-character share URL that connects the recipient with nothing to type. Both are peer-to-peer —
+  they differ only in which door you hand over.
+- **Native share sheet** on devices that support it, so sending the link is one tap rather than
+  copy-then-go-find-an-app.
 - **QR code** for phone-to-desktop pairing.
 - **Automatic resume.** A dropped connection reconnects and continues from the exact byte it
   stopped at, rather than starting over.

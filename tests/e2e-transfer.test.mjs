@@ -297,6 +297,10 @@ describe("end-to-end file transfer", () => {
     try {
       const senderPage = await openApp(senderCtx, statics.origin, "sender-link", diagnostics);
       await senderPage.getByRole("button", { name: "Choose file" }).click();
+      // Pick Link mode on the staged card, before sending - that is the real
+      // flow, and it is what makes the share URL the primary action rather
+      // than the typed key.
+      await senderPage.getByRole("button", { name: "Link" }).click();
       await senderPage.getByRole("button", { name: "Send", exact: true }).click();
       await senderPage.waitForFunction(
         () => /^\d{6}$/.test(document.querySelector(".code")?.textContent?.trim() ?? ""),
@@ -304,10 +308,8 @@ describe("end-to-end file transfer", () => {
         { timeout: 20_000 },
       );
 
-      const shareUrl = await senderPage.evaluate(() => {
-        const el = [...document.querySelectorAll("p")].find((p) => /\/[a-z0-9]{6,16}$/.test(p.textContent ?? ""));
-        return el?.textContent?.trim() ?? null;
-      });
+      await senderPage.locator(".share-link").waitFor({ state: "visible", timeout: 20_000 });
+      const shareUrl = (await senderPage.locator(".share-link").innerText()).trim();
       assert.ok(shareUrl, `sender should display a share link${failureContext()}`);
       const token = shareUrl.split("/").pop();
       assert.match(token, /^[a-z0-9]{9}$/, `expected a 9-character link token, got "${token}"`);
