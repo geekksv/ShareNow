@@ -1,22 +1,24 @@
-# Render Blueprint for the ShareNow signaling server.
+# Render Blueprint — one free web service serving the whole app.
 #
-# Deploys the backend only. The frontend goes to a static host (see DEPLOY.md),
-# because a static site is always-on and free, whereas this service sleeps on
-# the free tier - and you do not want the page itself waiting on a cold start.
+# backend/server.js serves frontend/dist when it exists, with express.static
+# registered before the SPA fallback, so real files (/sw.js, /assets/*) win and
+# only unknown paths fall through to index.html. That means share links work
+# with no rewrite rule, and there is nothing to configure for CORS because
+# everything is one origin.
 services:
   - type: web
-    name: sharenow-signaling
+    name: sharenow
     runtime: node
     plan: free
-    # Install only the backend's dependencies; the frontend is built elsewhere.
-    buildCommand: npm --prefix backend ci
+    buildCommand: npm --prefix backend ci && npm --prefix frontend ci && npm --prefix frontend run build
     startCommand: node backend/server.js
     healthCheckPath: /healthz
     envVars:
+      # Also pinned in .node-version, so a hand-configured service gets it too.
       - key: NODE_VERSION
         value: "20"
-      # Set this to your deployed frontend origin after the first deploy, e.g.
-      # https://sharenow.pages.dev - leaving it unset allows any origin, which
-      # is fine locally and wrong in production.
+      # Set to this service's own URL after the first deploy, e.g.
+      # https://sharenow.onrender.com - it stops other websites pointing their
+      # frontend at your signaling server. Leaving it unset allows any origin.
       - key: ALLOWED_ORIGINS
         sync: false

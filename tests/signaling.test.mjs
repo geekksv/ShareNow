@@ -205,6 +205,50 @@ describe("signaling server", () => {
     }
   });
 
+  it("refuses a WebSocket handshake from an origin outside ALLOWED_ORIGINS", async () => {
+    // socket.io's `cors` option does NOT cover this: CORS governs HTTP, and
+    // browsers never apply it to WebSocket handshakes - which is the only
+    // transport this client uses. Against a cors-only configuration a
+    // disallowed origin connected happily, so this test is what keeps the
+    // allowRequest check in place and the DEPLOY.md claim honest.
+    const allowed = "https://allowed.example";
+    const guarded = await startSignalingServer({ allowedOrigins: allowed });
+
+    const connectFrom = (origin) =>
+      new Promise((resolve) => {
+        const socket = io(guarded.url, {
+          transports: ["websocket"],
+          reconnection: false,
+          extraHeaders: { Origin: origin },
+        });
+        const timer = setTimeout(() => {
+          socket.close();
+          resolve("timeout");
+        }, 8000);
+        socket.once("connect", () => {
+          clearTimeout(timer);
+          socket.close();
+          resolve("connected");
+        });
+        socket.once("connect_error", () => {
+          clearTimeout(timer);
+          socket.close();
+          resolve("refused");
+        });
+      });
+
+    try {
+      assert.equal(await connectFrom(allowed), "connected", "the allowed origin must get through");
+      assert.equal(
+        await connectFrom("https://evil.example"),
+        "refused",
+        "a disallowed origin must be refused - otherwise ALLOWED_ORIGINS is decorative",
+      );
+    } finally {
+      await guarded.stop();
+    }
+  });
+
   it("ignores malformed frames instead of crashing", async () => {
     const socket = await connectClient(server.url);
     try {

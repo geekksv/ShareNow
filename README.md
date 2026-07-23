@@ -9,7 +9,7 @@
 [![Node](https://img.shields.io/badge/node-%E2%89%A520-3c873a)](https://nodejs.org)
 [![React](https://img.shields.io/badge/react-19-149eca)](https://react.dev)
 [![WebRTC](https://img.shields.io/badge/transport-WebRTC%20DataChannel-ff2d55)](https://developer.mozilla.org/docs/Web/API/RTCDataChannel)
-[![Tests](https://img.shields.io/badge/tests-24%20passing-2ea043)](#testing)
+[![Tests](https://img.shields.io/badge/tests-25%20passing-2ea043)](#testing)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
@@ -97,18 +97,25 @@ npm --prefix frontend run dev
 Open the app in two browser profiles (or two devices on the same network), drop a file on one
 side, and enter the key on the other.
 
-`frontend/public/config.json` holds the signaling URL. It is fetched at runtime rather than baked
-in at build time, so the deployed URL can change without rebuilding the frontend.
+`frontend/public/config.json` holds the signaling URL, fetched at runtime rather than baked in at
+build time. It ships **empty**, which means "the host that served this page" — so the
+single-service deployment needs no post-deploy edit. Vite proxies `/socket.io` to :8080 in
+development, so the same empty value works there too.
 
 ### Single-origin deployment
 
-If `frontend/dist` exists, the backend serves it alongside socket.io, so the whole app can run
-from one origin with no CORS configuration:
+If `frontend/dist` exists, the backend serves it alongside socket.io — `express.static` is
+registered before the SPA fallback, so real files win and only unknown paths resolve to
+`index.html`, which is what makes share links work:
 
 ```bash
 npm --prefix frontend run build
 npm --prefix backend start        # serves the API *and* the built site on :8080
 ```
+
+`ALLOWED_ORIGINS` is enforced on the WebSocket handshake via socket.io's `allowRequest`, not
+through CORS headers alone — CORS does not apply to WebSocket connections, so a CORS-only
+allowlist enforces nothing. There is a test for exactly that.
 
 ---
 

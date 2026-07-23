@@ -12,6 +12,14 @@ export async function loadConfig(): Promise<RuntimeConfig> {
   if (cached) return cached;
   const res = await fetch("/config.json", { cache: "no-store" });
   if (!res.ok) throw new Error(`Could not load /config.json (HTTP ${res.status}).`);
-  cached = (await res.json()) as RuntimeConfig;
+  const raw = (await res.json()) as Partial<RuntimeConfig>;
+
+  // An empty or missing value means "the host that served this page". That is
+  // the single-service deployment, where the backend serves the built frontend
+  // itself - the shipped config.json can stay empty and needs no post-deploy
+  // edit. Passing "" straight through would reach io("") and connect nowhere.
+  cached = {
+    signalingUrl: raw.signalingUrl?.trim() || window.location.origin,
+  };
   return cached;
 }

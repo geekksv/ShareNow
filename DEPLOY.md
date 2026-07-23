@@ -1,151 +1,159 @@
 # Deploying ShareNow for free
 
-Two pieces, two free hosts:
+One free **Render** web service runs the whole thing — the signaling server *and* the built
+frontend, on a single URL. No second host, no CORS to configure, no build-time settings.
 
-| Piece | Host | Why |
-|---|---|---|
-| `frontend/` (static site) | **Cloudflare Pages** | Free, always-on, global CDN, no cold start |
-| `backend/` (signaling) | **Render** free web service | Free, supports the WebSocket the signaling needs |
+That works because `backend/server.js` serves `frontend/dist` when it exists, registering
+`express.static` **before** the SPA fallback. Real files like `/sw.js` and `/assets/*` are served
+directly, and only unknown paths fall through to `index.html` — which is what makes share links
+(`https://your-app.onrender.com/3kh48up9c`) resolve.
 
-They are split because Render's free tier **sleeps after ~15 minutes idle**. If the page itself
-lived there, every first visit would stare at a blank screen for 30–60 seconds. Splitting means
-the site loads instantly and only *pairing* waits for the wake-up.
+**Cost: $0. No credit card.**
 
-The frontend reads its signaling URL from `frontend/public/config.json` at runtime, so this split
-needs no build-time configuration.
-
-**Total cost: $0.** No credit card is required for either.
+**The trade-off:** Render's free tier spins a service down after 15 minutes idle and takes about a
+minute to wake. With everything on one service that wait applies to *loading the page*. See
+[Keeping it awake](#keeping-it-awake) — and read the instance-hours maths there before you set a
+pinger to run around the clock.
 
 ---
 
-## Step 1 — Deploy the signaling server (Render)
+## Step 1 — Create the service
 
 1. Go to <https://dashboard.render.com> and sign up with GitHub.
-2. **New → Web Service**, then connect the `geekksv/ShareNow` repository.
+2. **New → Web Service**, connect the `geekksv/ShareNow` repository.
 3. Fill in:
-   - **Name**: `sharenow-signaling`
+   - **Name**: `sharenow`
    - **Region**: whichever is closest to you
    - **Branch**: `main`
    - **Runtime**: `Node`
-   - **Build Command**: `npm --prefix backend ci`
-   - **Start Command**: `node backend/server.js`
+   - **Build Command**:
+     ```
+     npm --prefix backend ci && npm --prefix frontend ci && npm --prefix frontend run build
+     ```
+   - **Start Command**:
+     ```
+     node backend/server.js
+     ```
    - **Instance Type**: **Free**
 4. Under **Advanced**, set **Health Check Path** to `/healthz`.
-5. Click **Create Web Service** and wait for the first deploy.
-6. Copy the URL it gives you — something like `https://sharenow-signaling.onrender.com`.
+5. **Create Web Service** and wait for the first build.
 
-Check it works:
+> The repo has `render.yaml`, so **New → Blueprint** works too and fills all of this in for you.
 
-```
-https://sharenow-signaling.onrender.com/healthz    →    ok
-```
+The Node version is pinned by `.node-version` at the repo root. Don't remove it — Render's default
+Node can be older than the frontend build requires.
 
-> The repo also contains `render.yaml`, so you can instead use **New → Blueprint** and let Render
-> read the settings from the file.
+### Check it
 
----
+| URL | Expected |
+|---|---|
+| `/healthz` | `ok` |
+| `/` | the app |
+| `/anything123` | the app (share links resolve) |
 
-## Step 2 — Point the frontend at it
-
-Edit **`frontend/public/config.json`** in the repo and commit:
-
-```json
-{
-  "signalingUrl": "https://sharenow-signaling.onrender.com"
-}
-```
-
-Use your real Render URL. No trailing slash.
-
-```bash
-git add frontend/public/config.json
-git commit -m "Point frontend at the deployed signaling server"
-git push
-```
+**Nothing else to configure.** `frontend/public/config.json` ships with an empty `signalingUrl`,
+which the app resolves to whatever host served the page. There is no post-deploy edit.
 
 ---
 
-## Step 3 — Deploy the frontend (Cloudflare Pages)
+## Step 2 — Lock it to your own origin
 
-1. Go to <https://dash.cloudflare.com> → **Workers & Pages → Create → Pages → Connect to Git**.
-2. Pick the `ShareNow` repository.
-3. Build settings:
-   - **Framework preset**: `None`
-   - **Build command**: `npm --prefix frontend ci && npm --prefix frontend run build`
-   - **Build output directory**: `frontend/dist`
-4. **Save and Deploy.**
-5. Copy the URL, e.g. `https://sharenow.pages.dev`.
-
-### Required: the SPA rewrite
-
-Share links are real paths (`https://sharenow.pages.dev/3kh48up9c`), so every unknown path must
-serve `index.html` or those links 404. Create **`frontend/public/_redirects`** containing:
-
-```
-/*    /index.html   200
-```
-
-Commit and push; Pages picks it up automatically. **Skip this and share links break** while the
-6-digit key keeps working — a confusing half-failure, so do it now rather than debug it later.
-
----
-
-## Step 4 — Lock the signaling server to your site
-
-Back in Render → your service → **Environment**, add:
+Render → your service → **Environment** → add:
 
 | Key | Value |
 |---|---|
-| `ALLOWED_ORIGINS` | `https://sharenow.pages.dev` |
+| `ALLOWED_ORIGINS` | `https://sharenow.onrender.com` |
 
-Use your real Pages URL. This stops other sites using your signaling server. Render redeploys
-automatically.
+Use your real URL, no trailing slash. This stops another website pointing its frontend at your
+signaling server and spending your instance hours.
+
+This is enforced on the WebSocket handshake itself, not merely through CORS headers — CORS does not
+apply to WebSocket connections, so a CORS-only allowlist would enforce nothing. There is a test
+covering exactly that.
 
 ---
 
-## Step 5 — Test it
+## Step 3 — Test it
 
-1. Open your Pages URL on two devices.
-2. Send a file with the 6-digit key.
+1. Open your Render URL on two devices.
+2. Send a file using the 6-digit key.
 3. Send another using the share link.
-4. Check the transfer card says **Direct connection**, not *Relayed*.
+4. Check the transfer card says **Direct connection**, not *Relayed*, and that it reports
+   **Verified** when the transfer finishes.
 
 ---
 
-## What to expect on the free tier
+## Keeping it awake
 
-- **First pairing after a quiet spell takes 30–60 seconds** while Render wakes the service. That
-  is the free tier working as designed, not a bug. It only affects pairing: once two peers are
-  connected the file goes directly between them, and the test suite verifies a transfer survives
-  the signaling server being killed outright mid-flight.
-- **Transfers themselves never touch either host.** Neither Render's nor Cloudflare's bandwidth is
-  consumed by your files, which is why a 100 GB transfer costs nothing to serve.
-- **Rooms are held in memory.** A restart drops in-progress pairings; peers reconnect with the
-  same key. Fine for one instance, which is all the free tier gives you anyway.
+A free service sleeps after 15 minutes idle. To avoid the ~1 minute wake, have something request
+`/healthz` on a schedule.
 
-### Keeping it awake (optional)
+**Use [cron-job.org](https://cron-job.org/en/)** — genuinely free with no paid tier, unlimited
+jobs, intervals down to one minute.
 
-A free uptime pinger (e.g. UptimeRobot) hitting `/healthz` every 10 minutes avoids the cold start.
-Check Render's current free-tier terms before relying on it — they have limited monthly instance
-hours, and a constant ping consumes them.
+1. Sign up, **Create cronjob**.
+2. URL: `https://sharenow.onrender.com/healthz`
+3. Schedule: **every 10 minutes**
+4. Save.
+
+The request is a plain `GET` with no headers, body or authentication, so any free pinger will do —
+you never need a tier that unlocks request options. [UptimeRobot](https://uptimerobot.com/) also
+works, but its free plan is restricted to personal, non-commercial use and only checks every 5
+minutes.
+
+### Read this before pinging 24/7
+
+Render gives **750 free instance hours per calendar month per workspace**. A sleeping service uses
+none. If you exhaust them, **Render suspends every free web service in your workspace until the
+next month.**
+
+A 31-day month is **744 hours**. So keeping this awake around the clock spends 744 of your 750 —
+it fits, with six hours of margin for the entire month, and only if this is the only free service
+in the workspace. Add a second one and everything gets suspended.
+
+**Recommended: restrict the pinger to the hours you'd actually use it** — cron-job.org lets you
+limit a job to a daily time window. 08:00–24:00 costs roughly 496 hours/month and leaves ~250 in
+reserve. The only cost is a one-minute wake for someone opening it at 3am.
+
+Two things to expect:
+
+- cron-job.org times out at 30 seconds, but a cold start takes ~60. A ping that *wakes* the service
+  will be reported as failed even though it did trigger the boot. Don't chase those.
+- A deploy or a Render-side restart still cold-starts regardless of pinging.
 
 ---
 
-## Alternative: one service, no split
+## What this costs Render
 
-Simpler to set up, worse first-load. The backend already serves `frontend/dist` when it exists:
+Nothing beyond the signaling messages. **Transfers never touch the server** — once two browsers are
+connected the file goes directly between them, so a 100 GB transfer consumes no hosting bandwidth.
+That is the whole reason this can be free at any file size.
 
-- **Build Command**: `npm --prefix backend ci && npm --prefix frontend ci && npm --prefix frontend run build`
-- **Start Command**: `node backend/server.js`
-- Set `frontend/public/config.json` to `{"signalingUrl": ""}` — an empty value means same-origin.
-
-Everything is on one URL with no CORS to configure, but the page load itself now waits on the
-cold start.
+Rooms are held in memory, so a restart drops in-progress pairings and peers reconnect with the same
+key. Fine for a single instance, which is all the free tier provides.
 
 ---
 
-## Custom domain (optional, free)
+## Optional: split hosting to remove the cold start
 
-Cloudflare Pages → your project → **Custom domains**. If the domain is already on Cloudflare it
-is a couple of clicks, and HTTPS is issued automatically. Remember to add the new origin to
-`ALLOWED_ORIGINS` on Render.
+If the wake-up becomes annoying, move the frontend to a static host that is always on, and leave
+only signaling on Render. The page then loads instantly and only *pairing* waits.
+
+1. **Cloudflare Pages** → connect the repo.
+   - Build command: `npm --prefix frontend ci && npm --prefix frontend run build`
+   - Output directory: `frontend/dist`
+2. Set `frontend/public/config.json` to your Render URL:
+   ```json
+   { "signalingUrl": "https://sharenow.onrender.com" }
+   ```
+3. Add the Pages URL to `ALLOWED_ORIGINS` on Render.
+
+`frontend/public/_redirects` already contains the SPA rewrite Pages and Netlify need for share
+links. It is inert on Render, which is why it can sit in the repo unused.
+
+---
+
+## Custom domain (free)
+
+Render → your service → **Settings → Custom Domains**. HTTPS is issued automatically. Add the new
+origin to `ALLOWED_ORIGINS` afterwards.

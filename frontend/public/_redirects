@@ -1,1 +1,7 @@
+# SPA rewrite so share-link paths (/3kh48up9c) resolve to the app.
+#
+# Only read by static hosts such as Cloudflare Pages and Netlify. It is inert
+# on Render, where backend/server.js does the same job with an Express
+# fallback - kept here so moving the frontend to a static host needs no extra
+# step. See DEPLOY.md.
 /*    /index.html   200

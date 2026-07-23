@@ -48,7 +48,34 @@ if (existsSync(join(FRONTEND_DIST, "index.html"))) {
 }
 
 const httpServer = createServer(app);
-const io = new Server(httpServer, { cors: { origin: corsOrigin } });
+
+/**
+ * Whether a handshake from this Origin may proceed.
+ *
+ * socket.io's `cors` option alone enforces nothing here: CORS governs HTTP
+ * requests, and browsers do not apply it to WebSocket handshakes - and this
+ * client connects with `transports: ["websocket"]`. Verified by connecting
+ * from a disallowed origin against the cors-only configuration: it succeeded.
+ * `allowRequest` runs on the handshake for every transport, so it is the only
+ * place the allowlist can actually be enforced.
+ *
+ * A configured allowlist requires a matching Origin, so a request without one
+ * is refused. Browsers always send it for WebSocket; a non-browser client must
+ * set it deliberately. An empty allowlist still means "allow any", which is
+ * what local development and the test harness rely on.
+ */
+function originAllowed(origin) {
+  if (ALLOWED_ORIGINS.length === 0) return true;
+  return typeof origin === "string" && ALLOWED_ORIGINS.includes(origin);
+}
+
+const io = new Server(httpServer, {
+  cors: { origin: corsOrigin },
+  allowRequest: (req, callback) => {
+    const ok = originAllowed(req.headers.origin);
+    callback(ok ? null : "FORBIDDEN_ORIGIN", ok);
+  },
+});
 
 const store = new RendezvousStore((socketId) => io.sockets.sockets.has(socketId));
 
