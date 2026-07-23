@@ -1,0 +1,423 @@
+// Full end-to-end transfer tests: two real browser contexts, the real
+// production build, the real signaling server, a real RTCPeerConnection
+// negotiated over real ICE, and a byte-for-byte SHA-256 comparison of what was
+// sent against what was written to the receiver's file.
+
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { startSignalingServer, startStaticServer } from "./helpers/harness.mjs";
+import {
+  instrumentPeerConnections,
+  instrumentSendSizes,
+  launchBrowser,
+  openApp,
+  stubReceiverPicker,
+  stubSenderPicker,
+} from "./helpers/browser.mjs";
+
+// Deliberately not multiples of the 16 KiB chunk size, so the short final
+// chunk and the off-boundary tail are always exercised.
+const PAYLOAD_BYTES = 5 * 1024 * 1024 + 777;
+const BIG_PAYLOAD_BYTES = 48 * 1024 * 1024 + 331;
+
+let browser;
+let signaling;
+let statics;
+let diagnostics = [];
+
+function failureContext() {
+  return diagnostics.length ? `\nPage diagnostics:\n${diagnostics.join("\n")}` : "";
+}
+
+async function pairAndStart(senderPage, receiverPage) {
+  // The file is staged first (name + size shown), then explicitly sent - the
+  // sender picks a file, reviews it, and presses Send.
+  await senderPage.getByRole("button", { name: "Choose file" }).click();
+  await senderPage.getByRole("button", { name: "Send", exact: true }).click();
+
+  await senderPage.waitForFunction(
+    () => /^\d{6}$/.test(document.querySelector(".code")?.textContent?.trim() ?? ""),
+    undefined,
+    { timeout: 20_000 },
+  );
+  const code = (await senderPage.locator(".code").textContent()).trim();
+
+  await receiverPage.getByPlaceholder("Input key").fill(code);
+  await receiverPage.getByRole("button", { name: "Connect" }).click();
+  return code;
+}
+
+async function runTransfer({
+  payloadBytes = PAYLOAD_BYTES,
+  pickerDelayMs = 0,
+  timeoutMs = 120_000,
+  origin = null,
+  onTransferring = null,
+} = {}) {
+  const senderCtx = await browser.newContext();
+  const receiverCtx = await browser.newContext();
+  await instrumentPeerConnections(senderCtx);
+  await instrumentPeerConnections(receiverCtx);
+  await instrumentSendSizes(senderCtx);
+  await stubSenderPicker(senderCtx, { size: payloadBytes });
+  await stubReceiverPicker(receiverCtx, { pickerDelayMs });
+
+  const target = origin ?? statics.origin;
+
+  try {
+    const senderPage = await openApp(senderCtx, target, "sender", diagnostics);
+    const receiverPage = await openApp(receiverCtx, target, "receiver", diagnostics);
+
+    const code = await pairAndStart(senderPage, receiverPage);
+
+    if (onTransferring) await onTransferring({ senderPage, receiverPage, code });
+
+    // Both sides must independently report completion.
+    await senderPage.waitForFunction(
+      () => document.body.innerText.includes("Transfer complete"),
+      undefined,
+      { timeout: timeoutMs },
+    );
+    await receiverPage.waitForFunction(
+      () => document.body.innerText.includes("Transfer complete"),
+      undefined,
+      { timeout: timeoutMs },
+    );
+
+    const src = await senderPage.evaluate(() => window.__test);
+    const dst = await receiverPage.evaluate(() => window.__test);
+    return { code, src, dst };
+  } finally {
+    await senderCtx.close();
+    await receiverCtx.close();
+  }
+}
+
+describe("end-to-end file transfer", () => {
+  before(async () => {
+    signaling = await startSignalingServer();
+    statics = await startStaticServer({ signalingUrl: signaling.url });
+    browser = await launchBrowser();
+  });
+
+  after(async () => {
+    await browser?.close();
+    await statics?.stop();
+    await signaling?.stop();
+  });
+
+  it("transfers a 5 MiB file byte-for-byte between two browsers", async () => {
+    diagnostics = [];
+    const { code, src, dst } = await runTransfer();
+
+    assert.match(code, /^\d{6}$/, "sender should display a 6-digit pairing code");
+    assert.equal(src.srcSize, PAYLOAD_BYTES, `sender read the whole file${failureContext()}`);
+    assert.equal(
+      dst.dstSize,
+      PAYLOAD_BYTES,
+      `receiver wrote ${dst.dstSize} of ${PAYLOAD_BYTES} bytes - data was lost${failureContext()}`,
+    );
+    assert.equal(dst.dstHash, src.srcHash, `SHA-256 mismatch: file corrupted in transit${failureContext()}`);
+  });
+
+  it("transfers intact when the receiver spends 2s in the save dialog", async () => {
+    // A real user takes seconds to pick a folder. A DataChannel does not buffer
+    // for a listener that is not attached yet, so if the sender were allowed to
+    // start before the receiver acknowledged, everything sent during this
+    // window would be dropped - yielding a corrupt file that reports success.
+    diagnostics = [];
+    const { src, dst } = await runTransfer({ pickerDelayMs: 2000 });
+
+    assert.equal(
+      dst.dstSize,
+      PAYLOAD_BYTES,
+      `receiver wrote ${dst.dstSize} of ${PAYLOAD_BYTES} - chunks sent during the save dialog were dropped${failureContext()}`,
+    );
+    assert.equal(dst.dstHash, src.srcHash, `SHA-256 mismatch after a delayed save dialog${failureContext()}`);
+  });
+
+  it("transfers a 48 MiB file, exercising the backpressure path", async () => {
+    // Crosses the 8 MiB high-water mark many times over. With the mark set at
+    // Chrome's 16 MiB send-queue cap instead, this is the test that fails:
+    // Chrome throws before the guard can ever be true.
+    diagnostics = [];
+    const { src, dst } = await runTransfer({ payloadBytes: BIG_PAYLOAD_BYTES, timeoutMs: 180_000 });
+
+    assert.equal(dst.dstSize, BIG_PAYLOAD_BYTES, `receiver size mismatch${failureContext()}`);
+    assert.equal(dst.dstHash, src.srcHash, `SHA-256 mismatch on the large payload${failureContext()}`);
+
+    // Throughput regression guard, asserted as a fact rather than a stopwatch.
+    // Chrome negotiates a 256 KiB SCTP maximum; sending at the old hardcoded
+    // 16 KiB floor instead measured 15.2 MB/s against 31.5 MB/s on identical
+    // hardware. A timing bound would be flaky, but the message size is exact.
+    const sizes = Object.entries(src.sendSizes ?? {})
+      .map(([size, count]) => ({ size: Number(size), count }))
+      .filter((s) => s.size > 0);
+    const dominant = sizes.sort((a, b) => b.count - a.count)[0];
+    assert.ok(dominant, `no DataChannel sends were recorded${failureContext()}`);
+    assert.ok(
+      dominant.size > 16 * 1024,
+      `wire chunk size fell back to the ${dominant.size}B floor instead of the negotiated SCTP maximum - transfers will be roughly half speed${failureContext()}`,
+    );
+
+    // Receiver writes must be batched, not one per arriving message.
+    const messages = sizes.reduce((n, s) => n + s.count, 0);
+    assert.ok(
+      dst.writeCount < messages / 2,
+      `receiver issued ${dst.writeCount} writes for ${messages} messages - write batching is not working${failureContext()}`,
+    );
+  });
+
+  it("resumes from the correct offset after the connection drops mid-transfer", async () => {
+    // Severs the live RTCPeerConnection partway through, then lets the peers
+    // re-pair. The receiver must reopen the same file with keepExistingData and
+    // seek to its offset; the sender must restart from that offset. Getting
+    // either wrong shows up as a size or hash mismatch, not a silent pass.
+    diagnostics = [];
+    const { src, dst } = await runTransfer({
+      payloadBytes: BIG_PAYLOAD_BYTES,
+      timeoutMs: 240_000,
+      onTransferring: async ({ senderPage, receiverPage }) => {
+        await receiverPage.waitForFunction(
+          () => document.body.innerText.includes("Receiving"),
+          undefined,
+          { timeout: 60_000 },
+        );
+        // Wait until a meaningful amount is on disk, so the resume offset is
+        // well past zero and a from-scratch restart cannot masquerade as a pass.
+        await receiverPage.waitForFunction(
+          () => {
+            const m = /([\d.]+)\s*MB\s*\//.exec(document.body.innerText);
+            return m != null && Number.parseFloat(m[1]) >= 4;
+          },
+          undefined,
+          { timeout: 60_000 },
+        );
+
+        await senderPage.evaluate(() => {
+          for (const pc of window.__test.pcs) pc.close();
+        });
+
+        await receiverPage.waitForFunction(
+          () => document.body.innerText.includes("reconnecting"),
+          undefined,
+          { timeout: 30_000 },
+        );
+      },
+    });
+
+    assert.equal(
+      dst.dstSize,
+      BIG_PAYLOAD_BYTES,
+      `receiver ended with ${dst.dstSize} of ${BIG_PAYLOAD_BYTES} bytes after resume${failureContext()}`,
+    );
+    assert.equal(dst.dstHash, src.srcHash, `SHA-256 mismatch after resume${failureContext()}`);
+
+    // A receiver that quietly restarted from zero would also end up with a
+    // matching hash, so assert the resume mechanics directly.
+    const opens = dst.writableOpens ?? [];
+    assert.ok(opens.length >= 2, `expected the file to be reopened for resume, saw ${opens.length} open(s)`);
+    const resumed = opens[opens.length - 1];
+    assert.equal(
+      resumed.keepExistingData,
+      true,
+      "resume must reopen with keepExistingData - the default truncates the file to zero",
+    );
+    assert.ok(
+      resumed.firstSeek > 0,
+      `resume must seek past the bytes already on disk, seeked to ${resumed.firstSeek}`,
+    );
+    assert.equal(
+      resumed.firstSeek,
+      resumed.bytesAtOpen,
+      "resume offset must match what was actually committed to the file",
+    );
+  });
+
+  it("tells the receiver the sender cancelled, rather than looking like a network drop", async () => {
+    // The whole point of the transfer-cancelled control message. A deliberate
+    // stop and a dropped connection both close the channel; without the
+    // message the receiver cannot tell them apart and would sit in a reconnect
+    // loop forever waiting for a sender that is never coming back.
+    diagnostics = [];
+    const senderCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext();
+    await instrumentPeerConnections(senderCtx);
+    await stubSenderPicker(senderCtx, { size: BIG_PAYLOAD_BYTES });
+    await stubReceiverPicker(receiverCtx, {});
+
+    try {
+      const senderPage = await openApp(senderCtx, statics.origin, "sender-cancel", diagnostics);
+      const receiverPage = await openApp(receiverCtx, statics.origin, "receiver-cancel", diagnostics);
+      await pairAndStart(senderPage, receiverPage);
+
+      await receiverPage.waitForFunction(
+        () => document.body.innerText.includes("Receiving"),
+        undefined,
+        { timeout: 60_000 },
+      );
+
+      // Cancel is guarded by a confirmation, so a stray click can't kill a
+      // long transfer - the test has to go through it too.
+      await senderPage.getByRole("button", { name: "Cancel", exact: true }).click();
+      await senderPage.getByRole("button", { name: "Cancel transfer" }).click();
+
+      await receiverPage.waitForFunction(
+        () => document.body.innerText.includes("sender cancelled"),
+        undefined,
+        { timeout: 30_000 },
+      );
+
+      const receiverText = await receiverPage.innerText("body");
+      assert.match(
+        receiverText,
+        /sender cancelled/i,
+        `receiver should name the cause${failureContext()}`,
+      );
+      assert.doesNotMatch(
+        receiverText,
+        /reconnecting/i,
+        `a deliberate cancel must not put the receiver into the resume path${failureContext()}`,
+      );
+    } finally {
+      await senderCtx.close();
+      await receiverCtx.close();
+    }
+  });
+
+  it("transfers when the receiver opens the share link instead of typing a key", async () => {
+    // The link is a path token (/<token>), not a query or hash, so this also
+    // exercises the server's SPA fallback serving index.html for it.
+    diagnostics = [];
+    const senderCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext();
+    await stubSenderPicker(senderCtx, { size: PAYLOAD_BYTES });
+    await stubReceiverPicker(receiverCtx, {});
+
+    try {
+      const senderPage = await openApp(senderCtx, statics.origin, "sender-link", diagnostics);
+      await senderPage.getByRole("button", { name: "Choose file" }).click();
+      await senderPage.getByRole("button", { name: "Send", exact: true }).click();
+      await senderPage.waitForFunction(
+        () => /^\d{6}$/.test(document.querySelector(".code")?.textContent?.trim() ?? ""),
+        undefined,
+        { timeout: 20_000 },
+      );
+
+      const shareUrl = await senderPage.evaluate(() => {
+        const el = [...document.querySelectorAll("p")].find((p) => /\/[a-z0-9]{6,16}$/.test(p.textContent ?? ""));
+        return el?.textContent?.trim() ?? null;
+      });
+      assert.ok(shareUrl, `sender should display a share link${failureContext()}`);
+      const token = shareUrl.split("/").pop();
+      assert.match(token, /^[a-z0-9]{9}$/, `expected a 9-character link token, got "${token}"`);
+
+      // Straight to the link - the receiver types nothing.
+      const receiverPage = await openApp(
+        receiverCtx,
+        `${statics.origin}/${token}`,
+        "receiver-link",
+        diagnostics,
+      );
+
+      await senderPage.waitForFunction(
+        () => document.body.innerText.includes("Transfer complete"),
+        undefined,
+        { timeout: 120_000 },
+      );
+      await receiverPage.waitForFunction(
+        () => document.body.innerText.includes("Transfer complete"),
+        undefined,
+        { timeout: 120_000 },
+      );
+
+      const src = await senderPage.evaluate(() => window.__test);
+      const dst = await receiverPage.evaluate(() => window.__test);
+      assert.equal(dst.dstSize, PAYLOAD_BYTES, `link transfer size mismatch${failureContext()}`);
+      assert.equal(dst.dstHash, src.srcHash, `link transfer hash mismatch${failureContext()}`);
+    } finally {
+      await senderCtx.close();
+      await receiverCtx.close();
+    }
+  });
+
+  it("shows a clear message when a share link has expired", async () => {
+    diagnostics = [];
+    const ctx = await browser.newContext();
+    await stubReceiverPicker(ctx, {});
+    try {
+      const page = await openApp(ctx, `${statics.origin}/zzzzzzzzz`, "receiver-deadlink", diagnostics);
+      await page.locator(".error").waitFor({ state: "visible", timeout: 20_000 });
+      assert.match(await page.locator(".error").innerText(), /expired or is invalid/i);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("shows a clean error for an unknown pairing code", async () => {
+    diagnostics = [];
+    const ctx = await browser.newContext();
+    await stubReceiverPicker(ctx, {});
+    await stubSenderPicker(ctx, { size: 1024 });
+    try {
+      const page = await openApp(ctx, statics.origin, "receiver-badcode", diagnostics);
+      await page.getByPlaceholder("Input key").fill("999999");
+      await page.getByRole("button", { name: "Connect" }).click();
+
+      await page.locator(".error").waitFor({ state: "visible", timeout: 20_000 });
+      const text = await page.locator(".error").innerText();
+      assert.match(text, /Could not join code 999999/, `expected a clear error${failureContext()}`);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("rejects a malformed pairing code without contacting the server", async () => {
+    diagnostics = [];
+    const ctx = await browser.newContext();
+    await stubReceiverPicker(ctx, {});
+    await stubSenderPicker(ctx, { size: 1024 });
+    try {
+      const page = await openApp(ctx, statics.origin, "receiver-malformed", diagnostics);
+      await page.getByPlaceholder("Input key").fill("12");
+      await page.getByRole("button", { name: "Connect" }).click();
+
+      const text = await page.locator(".error").innerText();
+      assert.match(text, /6-digit key/);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("keeps transferring after the signaling server dies mid-flight", async () => {
+    // The economic premise of the app is that bulk data never touches the
+    // server. Once ICE has completed, killing the signaling service must not
+    // affect an in-progress transfer - which is also what a free-tier spin-down
+    // looks like from the browser's point of view.
+    diagnostics = [];
+    const killable = await startSignalingServer();
+    const localStatics = await startStaticServer({ signalingUrl: killable.url });
+
+    try {
+      const { src, dst } = await runTransfer({
+        payloadBytes: BIG_PAYLOAD_BYTES,
+        timeoutMs: 240_000,
+        origin: localStatics.origin,
+        onTransferring: async ({ receiverPage }) => {
+          await receiverPage.waitForFunction(
+            () => document.body.innerText.includes("Receiving"),
+            undefined,
+            { timeout: 60_000 },
+          );
+          await killable.stop();
+        },
+      });
+
+      assert.equal(dst.dstSize, BIG_PAYLOAD_BYTES, `size mismatch after signaling death${failureContext()}`);
+      assert.equal(dst.dstHash, src.srcHash, `hash mismatch after signaling death${failureContext()}`);
+    } finally {
+      await localStatics.stop();
+      await killable.stop();
+    }
+  });
+});

@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+/* Tailwind v4 needs no tailwind.config.js and no PostCSS step - the import
+   above plus @tailwindcss/vite in vite.config.ts is the whole setup. */
+
+@theme {
+  --color-accent: #ff2d55;
+  --color-accent-dark: #e62648;
+  --color-ink: #1a1a1a;
+  --color-subtle: #6f6f6f;
+  --color-muted: #9b9b9b;
+  --color-field: #f1f1f1;
+  --color-hairline: #e6e6e6;
+}
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  /*
+    One continuous wash for the whole page. Fixed to the viewport, so scrolling
+    never reveals a seam or a stretch of bare white - every section sits on the
+    same surface as the send/receive cards rather than looking like a separate
+    panel bolted underneath.
+
+    It deliberately stops short of pure white at the bottom; ending at #fff made
+    the lower half read as a different background from the top.
+  */
+  background: linear-gradient(180deg, #fbdae2 0%, #fdeaee 45%, #fef4f6 100%);
+  background-attachment: fixed;
+  color: var(--color-ink);
+  -webkit-font-smoothing: antialiased;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial,
+    sans-serif;
+}
+
+@layer components {
+  .card {
+    @apply rounded-xl bg-white p-6;
+    /* Wide, soft, slightly warm - a neutral grey shadow reads dirty against
+       the pink wash. */
+    box-shadow:
+      0 1px 2px rgba(190, 120, 140, 0.06),
+      0 18px 40px -14px rgba(190, 120, 140, 0.38);
+  }
+
+  .card-title {
+    @apply text-[22px] font-bold leading-tight tracking-tight text-ink;
+  }
+
+  .muted {
+    @apply text-[13px] leading-snug text-muted;
+  }
+
+  .linkish {
+    @apply cursor-pointer bg-transparent text-[13px] text-muted transition-colors hover:text-subtle;
+  }
+
+  .field {
+    @apply w-full rounded-md border-0 bg-field px-4 py-3.5 text-[15px] text-ink outline-none
+      placeholder:text-muted focus:ring-2 focus:ring-accent/30;
+  }
+
+  .btn-accent {
+    @apply w-full cursor-pointer rounded-md bg-accent py-3.5 text-[15px] font-semibold text-white
+      transition-colors hover:bg-accent-dark disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  /* The pairing code. Rendered as six separate tiles, but textContent stays
+     exactly the six digits so it can be read as one value. */
+  .code {
+    @apply grid grid-cols-6 gap-1.5;
+  }
+
+  .code-digit {
+    @apply flex items-center justify-center rounded-md bg-field py-3.5 text-[26px] font-bold
+      tabular-nums text-ink;
+  }
+
+  .error {
+    @apply rounded-md bg-accent/8 px-3.5 py-2.5 text-[13px] leading-snug text-accent-dark;
+  }
+}

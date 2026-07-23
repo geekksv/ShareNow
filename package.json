@@ -1,0 +1,19 @@
+{
+  "name": "sharenow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Peer-to-peer large file transfer over WebRTC. The server relays signaling only.",
+  "scripts": {
+    "build:frontend": "npm --prefix frontend run build",
+    "build": "npm run build:frontend",
+    "pretest": "npm run build",
+    "test": "node --test --test-concurrency=1 tests/",
+    "test:signaling": "node --test tests/signaling.test.mjs",
+    "test:e2e": "node --test tests/e2e-transfer.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.56.0",
+    "socket.io-client": "^4.8.3"
+  }
+}

@@ -1,0 +1,222 @@
+// Signaling protocol tests. No browser: these drive the real server over a
+// real socket.io client.
+
+import { after, before, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { io } from "socket.io-client";
+import { startSignalingServer } from "./helpers/harness.mjs";
+
+let server;
+
+function connectClient(url) {
+  return new Promise((resolve, reject) => {
+    const socket = io(url, { transports: ["websocket"], reconnection: false });
+    socket.once("connect", () => resolve(socket));
+    socket.once("connect_error", reject);
+  });
+}
+
+function emit(socket, event, payload) {
+  return new Promise((resolve) => socket.emit(event, payload, resolve));
+}
+
+function once(socket, event, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout waiting for "${event}"`)), timeoutMs);
+    socket.once(event, (payload) => {
+      clearTimeout(timer);
+      resolve(payload);
+    });
+  });
+}
+
+describe("signaling server", () => {
+  before(async () => {
+    server = await startSignalingServer();
+  });
+
+  after(async () => {
+    await server?.stop();
+  });
+
+  it("answers the health check", async () => {
+    const res = await fetch(`${server.url}/healthz`);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), "ok");
+  });
+
+  it("issues a 6-digit pairing code", async () => {
+    const socket = await connectClient(server.url);
+    try {
+      const res = await emit(socket, "create", {});
+      assert.equal(res.type, "created");
+      assert.match(res.code, /^\d{6}$/);
+      assert.ok(res.expiresInSec > 0);
+    } finally {
+      socket.close();
+    }
+  });
+
+  it("pairs two peers on the same code and notifies both", async () => {
+    const sender = await connectClient(server.url);
+    const receiver = await connectClient(server.url);
+    try {
+      const { code } = await emit(sender, "create", {});
+
+      const waiting = await emit(sender, "join", { code, role: "sender" });
+      assert.equal(waiting.type, "waiting", "first peer should be told to wait");
+
+      const senderPaired = once(sender, "paired");
+      const receiverAck = await emit(receiver, "join", { code, role: "receiver" });
+
+      assert.equal(receiverAck.type, "paired");
+      assert.equal(receiverAck.peerRole, "sender");
+      assert.equal((await senderPaired).peerRole, "receiver");
+    } finally {
+      sender.close();
+      receiver.close();
+    }
+  });
+
+  it("relays offer, answer and ICE candidates to the other peer only", async () => {
+    const sender = await connectClient(server.url);
+    const receiver = await connectClient(server.url);
+    try {
+      const { code } = await emit(sender, "create", {});
+      await emit(sender, "join", { code, role: "sender" });
+      await emit(receiver, "join", { code, role: "receiver" });
+
+      const gotOffer = once(receiver, "signal");
+      sender.emit("signal", { code, kind: "offer", data: { sdp: "fake-offer" } });
+      const offer = await gotOffer;
+      assert.equal(offer.kind, "offer");
+      assert.deepEqual(offer.data, { sdp: "fake-offer" });
+
+      const gotAnswer = once(sender, "signal");
+      receiver.emit("signal", { code, kind: "answer", data: { sdp: "fake-answer" } });
+      assert.equal((await gotAnswer).kind, "answer");
+
+      const gotCandidate = once(receiver, "signal");
+      sender.emit("signal", { code, kind: "ice-candidate", data: { candidate: "x" } });
+      assert.equal((await gotCandidate).kind, "ice-candidate");
+    } finally {
+      sender.close();
+      receiver.close();
+    }
+  });
+
+  it("rejects an unknown pairing code", async () => {
+    const socket = await connectClient(server.url);
+    try {
+      const res = await emit(socket, "join", { code: "999999", role: "receiver" });
+      assert.equal(res.type, "error");
+      assert.equal(res.code, "CODE_NOT_FOUND");
+      assert.match(res.message, /999999/);
+    } finally {
+      socket.close();
+    }
+  });
+
+  it("refuses a third peer trying to take an occupied role", async () => {
+    const sender = await connectClient(server.url);
+    const receiver = await connectClient(server.url);
+    const intruder = await connectClient(server.url);
+    try {
+      const { code } = await emit(sender, "create", {});
+      await emit(sender, "join", { code, role: "sender" });
+      await emit(receiver, "join", { code, role: "receiver" });
+
+      const res = await emit(intruder, "join", { code, role: "receiver" });
+      assert.equal(res.type, "error");
+      assert.equal(res.code, "CODE_TAKEN", "a live role must not be hijackable");
+    } finally {
+      sender.close();
+      receiver.close();
+      intruder.close();
+    }
+  });
+
+  it("tells the surviving peer when the other disconnects", async () => {
+    const sender = await connectClient(server.url);
+    const receiver = await connectClient(server.url);
+    try {
+      const { code } = await emit(sender, "create", {});
+      await emit(sender, "join", { code, role: "sender" });
+      await emit(receiver, "join", { code, role: "receiver" });
+
+      const left = once(sender, "peer-left");
+      receiver.close();
+      await left;
+    } finally {
+      sender.close();
+      receiver.close();
+    }
+  });
+
+  it("lets a dropped peer rejoin the same code and re-pair", async () => {
+    // This is the whole server-side cost of resume: the room outlives a
+    // disconnect, so the peer can come back to the same code.
+    const sender = await connectClient(server.url);
+    let receiver = await connectClient(server.url);
+    try {
+      const { code } = await emit(sender, "create", {});
+      await emit(sender, "join", { code, role: "sender" });
+      await emit(receiver, "join", { code, role: "receiver" });
+
+      // Arm the listener before closing, or the notification races past it.
+      const left = once(sender, "peer-left");
+      receiver.close();
+      await left;
+
+      receiver = await connectClient(server.url);
+      const rePaired = once(sender, "paired");
+      const res = await emit(receiver, "rejoin", { code, role: "receiver" });
+
+      assert.equal(res.type, "paired", "rejoin should re-pair, not error");
+      await rePaired;
+    } finally {
+      sender.close();
+      receiver.close();
+    }
+  });
+
+  it("rate-limits code creation per IP", async () => {
+    // Needs its own server: the shared one runs with the limit raised, since
+    // every test client comes from 127.0.0.1 and would otherwise starve later
+    // tests of codes. Here the production defaults apply - 5 burst, then ~1 per
+    // 12s - so the 6th immediate request must be refused. Without this a 1M-key
+    // code space is trivially enumerable.
+    const strict = await startSignalingServer({
+      env: { CREATE_RATE_BURST: "5", CREATE_RATE_PER_MIN: "5" },
+    });
+    const socket = await connectClient(strict.url);
+    try {
+      const results = [];
+      for (let i = 0; i < 8; i++) results.push(await emit(socket, "create", {}));
+
+      const created = results.filter((r) => r.type === "created").length;
+      const limited = results.filter((r) => r.code === "RATE_LIMITED").length;
+
+      assert.equal(created, 5, `expected exactly the burst of 5, got ${created}`);
+      assert.equal(limited, 3, `expected the remaining 3 to be refused, got ${limited}`);
+    } finally {
+      socket.close();
+      await strict.stop();
+    }
+  });
+
+  it("ignores malformed frames instead of crashing", async () => {
+    const socket = await connectClient(server.url);
+    try {
+      socket.emit("join", { code: "abc", role: "receiver" });
+      socket.emit("signal", { nonsense: true });
+      socket.emit("join", null);
+
+      // Still responsive afterwards.
+      const res = await emit(socket, "ping-server", {});
+      assert.equal(res.type, "pong");
+    } finally {
+      socket.close();
+    }
+  });
+});
