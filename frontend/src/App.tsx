@@ -1,6 +1,7 @@
 import { SendCard } from "./components/SendCard";
 import { ReceiveCard } from "./components/ReceiveCard";
 import { Explainer } from "./components/Explainer";
+import { AppearancePicker } from "./components/AppearancePicker";
 import { LogoMark } from "./components/icons";
 import { canReceiveToDisk, canReceiveViaServiceWorker } from "./lib/env-support";
 
@@ -31,15 +32,18 @@ export default function App() {
       {/* No panel of its own - it sits directly on the page wash so the whole
           page reads as one surface. */}
       <header className="relative">
-        <div className="mx-auto flex max-w-5xl items-center gap-2.5 px-5 py-4">
-          <LogoMark className="h-8 w-8 shrink-0 text-accent" />
-          {/* leading-none + items-center is what actually lines the wordmark up
-              with the mark: the icon has no text baseline to align to, so
-              centring on the cross-axis is the only thing that stays true
-              across font sizes. */}
-          <span className="text-[21px] font-bold leading-none tracking-tight text-ink">
-            Share<span className="text-accent">Now</span>
-          </span>
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-2.5 px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <LogoMark className="h-8 w-8 shrink-0 text-accent" />
+            {/* leading-none + items-center is what actually lines the wordmark
+                up with the mark: the icon has no text baseline to align to, so
+                centring on the cross-axis is the only thing that stays true
+                across font sizes. */}
+            <span className="text-[21px] font-bold leading-none tracking-tight text-ink">
+              Share<span className="text-accent">Now</span>
+            </span>
+          </div>
+          <AppearancePicker />
         </div>
       </header>
 

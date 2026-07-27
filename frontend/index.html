@@ -10,6 +10,19 @@
       content="Send files straight from one browser to another. Nothing is uploaded, nothing is stored, and there is no size limit."
     />
     <title>ShareNow — peer-to-peer file transfer</title>
+    <script>
+      // Apply the saved theme/shape before first paint, so a reload never
+      // flashes the default palette. Keys mirror appearance.ts; kept inline
+      // and dependency-free because it must run before the bundle loads.
+      (function () {
+        try {
+          var t = localStorage.getItem("sharenow:theme");
+          if (t) document.documentElement.dataset.theme = t;
+        } catch (e) {
+          /* storage blocked (private mode) - the default palette applies */
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

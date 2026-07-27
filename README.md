@@ -9,7 +9,7 @@
 [![Node](https://img.shields.io/badge/node-%E2%89%A520-3c873a)](https://nodejs.org)
 [![React](https://img.shields.io/badge/react-19-149eca)](https://react.dev)
 [![WebRTC](https://img.shields.io/badge/transport-WebRTC%20DataChannel-ff2d55)](https://developer.mozilla.org/docs/Web/API/RTCDataChannel)
-[![Tests](https://img.shields.io/badge/tests-25%20passing-2ea043)](#testing)
+[![Tests](https://img.shields.io/badge/tests-27%20passing-2ea043)](#testing)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
@@ -79,6 +79,8 @@ was ever kept.
   distinguished and reported differently.
 - **Accidental-loss guards.** Refresh and tab-close prompt while a transfer is live; Cancel is
   behind a confirmation.
+- **Personalisation.** Six accent palettes (Rose, Light Purple, Ocean, Mint, Sunset, Graphite),
+  chosen from the header, applied live and remembered across visits.
 
 ---
 

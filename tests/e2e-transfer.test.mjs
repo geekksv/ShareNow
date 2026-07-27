@@ -626,3 +626,69 @@ describe("end-to-end file transfer", () => {
     }
   });
 });
+
+describe("appearance switcher", () => {
+  let browser2;
+  let signaling2;
+  let statics2;
+
+  before(async () => {
+    signaling2 = await startSignalingServer();
+    statics2 = await startStaticServer({ signalingUrl: signaling2.url });
+    browser2 = await launchBrowser();
+  });
+
+  after(async () => {
+    await browser2?.close();
+    await statics2?.stop();
+    await signaling2?.stop();
+  });
+
+  it("applies a chosen palette live and remembers it across a reload", async () => {
+    // Proves the whole mechanism, not just that a class toggled: the attribute
+    // is set, the CSS variable actually changes, a real accent-coloured button
+    // repaints with it, and the choice survives a reload via localStorage.
+    const ctx = await browser2.newContext();
+    try {
+      const page = await ctx.newPage();
+      await page.goto(statics2.origin, { waitUntil: "networkidle" });
+
+      const accentBefore = await page.evaluate(() =>
+        getComputedStyle(document.documentElement).getPropertyValue("--color-accent").trim(),
+      );
+
+      await page.getByRole("button", { name: "Appearance" }).click();
+      await page.getByRole("button", { name: "Light Purple" }).click();
+
+      const applied = await page.evaluate(() => ({
+        attr: document.documentElement.dataset.theme,
+        accent: getComputedStyle(document.documentElement).getPropertyValue("--color-accent").trim(),
+        stored: localStorage.getItem("sharenow:theme"),
+      }));
+      assert.equal(applied.attr, "lavender", "data-theme should switch");
+      assert.notEqual(applied.accent, accentBefore, "--color-accent should actually change");
+      assert.equal(applied.stored, "lavender", "the choice should be persisted");
+
+      // A real accent-driven element must repaint with the new colour. The
+      // "Now" wordmark uses text-accent and is always present, unlike
+      // .btn-accent which only appears once a file is staged.
+      const accentText = await page.evaluate(() => {
+        const el = document.querySelector("header .text-accent");
+        return el ? getComputedStyle(el).color : null;
+      });
+      // #8b5cf6
+      assert.equal(accentText, "rgb(139, 92, 246)", "an accent element should take the new palette");
+
+      // Persistence: a fresh page in the same context restores it before paint.
+      const page2 = await ctx.newPage();
+      await page2.goto(statics2.origin, { waitUntil: "domcontentloaded" });
+      assert.equal(
+        await page2.evaluate(() => document.documentElement.dataset.theme),
+        "lavender",
+        "the saved palette should be applied on the next load",
+      );
+    } finally {
+      await ctx.close();
+    }
+  });
+});

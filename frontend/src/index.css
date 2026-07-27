@@ -13,23 +13,77 @@
   --color-hairline: #e6e6e6;
 }
 
+/*
+  Rose is the default theme, so its values live on the base :root and need no
+  data-theme attribute. Runtime theming overrides --color-accent / -dark /
+  --page-gradient / --card-shadow on :root[data-theme="…"]; because the Tailwind
+  utilities above resolve to var(--color-accent), those overrides cascade into
+  every button, tile, badge and icon with no markup change. See appearance.ts.
+*/
 :root {
   color-scheme: light;
+  --page-gradient: linear-gradient(180deg, #fbdae2 0%, #fdeaee 45%, #fef4f6 100%);
+  /* A neutral grey shadow reads dirty against a coloured wash, so the tint
+     tracks the theme. */
+  --card-shadow:
+    0 1px 2px rgba(190, 120, 140, 0.06),
+    0 18px 40px -14px rgba(190, 120, 140, 0.38);
+}
+
+:root[data-theme="lavender"] {
+  --color-accent: #8b5cf6;
+  --color-accent-dark: #7c3aed;
+  --page-gradient: linear-gradient(180deg, #ece9fb 0%, #f3f0fc 45%, #f8f6fe 100%);
+  --card-shadow:
+    0 1px 2px rgba(139, 92, 246, 0.06),
+    0 18px 40px -14px rgba(139, 92, 246, 0.32);
+}
+
+:root[data-theme="ocean"] {
+  --color-accent: #0284c7;
+  --color-accent-dark: #0369a1;
+  --page-gradient: linear-gradient(180deg, #dceffb 0%, #ecf6fd 45%, #f5fbfe 100%);
+  --card-shadow:
+    0 1px 2px rgba(2, 132, 199, 0.06),
+    0 18px 40px -14px rgba(2, 132, 199, 0.3);
+}
+
+:root[data-theme="mint"] {
+  --color-accent: #059669;
+  --color-accent-dark: #047857;
+  --page-gradient: linear-gradient(180deg, #d8f3e8 0%, #ebfaf3 45%, #f5fdf9 100%);
+  --card-shadow:
+    0 1px 2px rgba(5, 150, 105, 0.06),
+    0 18px 40px -14px rgba(5, 150, 105, 0.3);
+}
+
+:root[data-theme="sunset"] {
+  --color-accent: #ea580c;
+  --color-accent-dark: #c2410c;
+  --page-gradient: linear-gradient(180deg, #fde7d5 0%, #fef3e8 45%, #fffaf4 100%);
+  --card-shadow:
+    0 1px 2px rgba(234, 88, 12, 0.06),
+    0 18px 40px -14px rgba(234, 88, 12, 0.3);
+}
+
+:root[data-theme="graphite"] {
+  --color-accent: #1f2937;
+  --color-accent-dark: #111827;
+  --page-gradient: linear-gradient(180deg, #eceef1 0%, #f4f5f7 45%, #fafbfc 100%);
+  --card-shadow:
+    0 1px 2px rgba(31, 41, 55, 0.06),
+    0 18px 40px -14px rgba(31, 41, 55, 0.28);
 }
 
 body {
   margin: 0;
   min-height: 100dvh;
   /*
-    One continuous wash for the whole page. Fixed to the viewport, so scrolling
-    never reveals a seam or a stretch of bare white - every section sits on the
-    same surface as the send/receive cards rather than looking like a separate
-    panel bolted underneath.
-
-    It deliberately stops short of pure white at the bottom; ending at #fff made
-    the lower half read as a different background from the top.
+    One continuous wash for the whole page, fixed to the viewport so scrolling
+    never reveals a seam - every section sits on the same surface as the cards.
+    Driven by --page-gradient so it re-themes with the accent.
   */
-  background: linear-gradient(180deg, #fbdae2 0%, #fdeaee 45%, #fef4f6 100%);
+  background: var(--page-gradient);
   background-attachment: fixed;
   color: var(--color-ink);
   -webkit-font-smoothing: antialiased;
@@ -39,12 +93,12 @@ body {
 
 @layer components {
   .card {
-    @apply rounded-xl bg-white p-6;
-    /* Wide, soft, slightly warm - a neutral grey shadow reads dirty against
-       the pink wash. */
-    box-shadow:
-      0 1px 2px rgba(190, 120, 140, 0.06),
-      0 18px 40px -14px rgba(190, 120, 140, 0.38);
+    @apply bg-white p-6;
+    position: relative;
+    /* Blob: an organic asymmetric radius - the fixed card shape. box-shadow
+       follows the radius, and the form still fits within the straight edges. */
+    border-radius: 2.25rem 0.9rem 2.25rem 0.9rem;
+    box-shadow: var(--card-shadow);
   }
 
   .card-title {
@@ -84,3 +138,4 @@ body {
     @apply rounded-md bg-accent/8 px-3.5 py-2.5 text-[13px] leading-snug text-accent-dark;
   }
 }
+
