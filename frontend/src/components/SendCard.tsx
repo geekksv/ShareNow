@@ -6,7 +6,7 @@ import { loadConfig } from "../lib/config";
 import { hasOpenFilePicker } from "../lib/env-support";
 import { SignalingClient } from "../lib/signaling-client";
 import { WebRtcTransport, type ConnectionKind } from "../lib/webrtc-transport";
-import { sendFile, TransferCancelled } from "../lib/send-pipeline";
+import { sendFile, sendFiles, TransferCancelled, type OutgoingFile } from "../lib/send-pipeline";
 import { StreamingHasher } from "../lib/hasher";
 import { useTransferProgress, formatBytes } from "../lib/use-transfer-progress";
 import { useUnloadGuard } from "../lib/use-unload-guard";
@@ -35,6 +35,31 @@ const fade = {
   exit: { opacity: 0, y: -6 },
   transition: { duration: 0.18 },
 };
+
+/**
+ * Turns picked/dropped files into transfer items with a relative path.
+ * `webkitRelativePath` (folder input) or react-dropzone's `path` carry the
+ * subfolder structure; a plain file falls back to its name.
+ */
+function toOutgoing(files: File[]): OutgoingFile[] {
+  return files
+    .filter((f) => f.size > 0 || !f.name.startsWith(".")) // skip macOS .DS_Store-style noise
+    .map((f) => {
+      const rel =
+        (f as File & { webkitRelativePath?: string }).webkitRelativePath ||
+        (f as File & { path?: string }).path ||
+        f.name;
+      // react-dropzone prefixes root files with "./" and folder inputs may use
+      // a leading "/"; strip both so a lone file stays a bare name (and takes
+      // the resumable single-file path) while folders keep their structure.
+      const path = String(rel).replace(/^\.\//, "").replace(/^\/+/, "") || f.name;
+      return { file: f, path };
+    });
+}
+
+const totalSize = (items: OutgoingFile[]) => items.reduce((n, i) => n + i.file.size, 0);
+/** A single loose file keeps the resumable direct-save path; anything else zips. */
+const isSingleFile = (items: OutgoingFile[]) => items.length === 1 && !items[0].path.includes("/");
 
 function ModeTab({
   active,
@@ -138,7 +163,7 @@ function ShareLinkPanel({
 export function SendCard() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [code, setCode] = useState<string | null>(null);
-  const [file, setFile] = useState<File | null>(null);
+  const [items, setItems] = useState<OutgoingFile[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -153,7 +178,7 @@ export function SendCard() {
 
   const signalingRef = useRef<SignalingClient | null>(null);
   const transportRef = useRef<WebRtcTransport | null>(null);
-  const fileRef = useRef<File | null>(null);
+  const itemsRef = useRef<OutgoingFile[]>([]);
   // Mirrored into a ref because the `paired` listener is registered before the
   // server has issued a code - a closure over the state variable would capture
   // null and never see the update.
@@ -193,9 +218,9 @@ export function SendCard() {
     attemptRef.current = true;
 
     const signaling = signalingRef.current;
-    const currentFile = fileRef.current;
+    const currentItems = itemsRef.current;
     const currentCode = codeRef.current;
-    if (!signaling || !currentFile || !currentCode) {
+    if (!signaling || currentItems.length === 0 || !currentCode) {
       attemptRef.current = false;
       return;
     }
@@ -228,22 +253,24 @@ export function SendCard() {
       hasherRef.current = hasher;
 
       abortRef.current = new AbortController();
-      await sendFile(
-        currentFile,
-        transferIdRef.current,
-        control,
-        data,
-        (progress) => {
-          if (progress.sentBytes > 0) sentAnythingRef.current = true;
-          report(progress.sentBytes, progress.totalBytes);
-        },
-        {
-          maxMessageSize: transport.maxMessageSize,
-          abortSignal: abortRef.current.signal,
-          onBytes: (chunk) => hasher.update(chunk),
-          digest: () => hasher.digest(),
-        },
-      );
+      const onProgress = (progress: { sentBytes: number; totalBytes: number }) => {
+        if (progress.sentBytes > 0) sentAnythingRef.current = true;
+        report(progress.sentBytes, progress.totalBytes);
+      };
+      const sendOpts = {
+        maxMessageSize: transport.maxMessageSize,
+        abortSignal: abortRef.current.signal,
+        onBytes: (chunk: Uint8Array) => hasher.update(chunk),
+        digest: () => hasher.digest(),
+      };
+
+      // A single loose file keeps the resumable direct-save path; multiple
+      // files or a folder go through the manifest + zip path.
+      if (isSingleFile(currentItems)) {
+        await sendFile(currentItems[0].file, transferIdRef.current, control, data, onProgress, sendOpts);
+      } else {
+        await sendFiles(currentItems, transferIdRef.current, control, data, onProgress, sendOpts);
+      }
 
       stop();
       setPhase("done");
@@ -291,13 +318,20 @@ export function SendCard() {
   const runAttemptRef = useRef<(() => Promise<void>) | null>(null);
   runAttemptRef.current = runAttempt;
 
-  const stageFile = useCallback(
-    (picked: File) => {
-      setFile(picked);
-      fileRef.current = picked;
-      transferIdRef.current = crypto.randomUUID();
+  const addItems = useCallback(
+    (files: File[]) => {
+      const incoming = toOutgoing(files);
+      if (incoming.length === 0) return;
+      setItems((prev) => {
+        // De-dup by path so "Add more" doesn't double-count a re-pick.
+        const seen = new Set(prev.map((i) => i.path));
+        const merged = [...prev, ...incoming.filter((i) => !seen.has(i.path))];
+        itemsRef.current = merged;
+        reset(totalSize(merged));
+        return merged;
+      });
+      if (!transferIdRef.current) transferIdRef.current = crypto.randomUUID();
       sentAnythingRef.current = false;
-      reset(picked.size);
       setErrorMessage(null);
       setPhase("staged");
     },
@@ -305,7 +339,7 @@ export function SendCard() {
   );
 
   const beginTransfer = useCallback(async () => {
-    if (!fileRef.current) return;
+    if (itemsRef.current.length === 0) return;
     setPhase("waiting-code");
 
     try {
@@ -357,28 +391,37 @@ export function SendCard() {
       return;
     }
     try {
-      const [handle] = await window.showOpenFilePicker!();
-      stageFile(await handle.getFile());
+      const handles = await window.showOpenFilePicker!({ multiple: true });
+      const files = await Promise.all(handles.map((h) => h.getFile()));
+      addItems(files);
     } catch {
       // User cancelled the picker - not an error worth surfacing.
     }
-  }, [stageFile]);
+  }, [addItems]);
 
-  const onDrop = useCallback(
-    (accepted: File[]) => {
-      if (accepted[0]) stageFile(accepted[0]);
+  // Folders come through a hidden <input webkitdirectory>: every browser gives
+  // each File a webkitRelativePath carrying the subfolder structure, which
+  // showDirectoryPicker (Chromium-only) would not do cross-browser.
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const chooseFolder = useCallback(() => folderInputRef.current?.click(), []);
+  const onFolderPicked = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      addItems(Array.from(e.target.files ?? []));
+      e.target.value = ""; // allow re-picking the same folder
     },
-    [stageFile],
+    [addItems],
   );
 
-  // `open` is the fallback file dialog for browsers without
-  // showOpenFilePicker. useFsAccessApi is off so react-dropzone doesn't try
-  // the Chromium picker itself and re-introduce the same gap.
-  // noClick stays on: the card is large, and a stray click anywhere on it
-  // popping a file dialog is hostile.
+  const onDrop = useCallback((accepted: File[]) => addItems(accepted), [addItems]);
+
+  // `open` is the fallback file dialog for browsers without showOpenFilePicker.
+  // useFsAccessApi is off so react-dropzone doesn't try the Chromium picker
+  // itself and re-introduce the same gap. multiple:true accepts dropped folders
+  // (react-dropzone recurses them, attaching each file's path). noClick stays
+  // on: a stray click on the large card popping a dialog is hostile.
   const { getRootProps, getInputProps, isDragActive, open } = useDropzone({
     onDrop,
-    multiple: false,
+    multiple: true,
     noClick: true,
     noKeyboard: true,
     useFsAccessApi: false,
@@ -414,10 +457,11 @@ export function SendCard() {
     signalingRef.current?.leave();
     signalingRef.current?.close();
     signalingRef.current = null;
-    fileRef.current = null;
+    itemsRef.current = [];
     codeRef.current = null;
+    transferIdRef.current = "";
     sentAnythingRef.current = false;
-    setFile(null);
+    setItems([]);
     setCode(null);
     setLinkToken(null);
     setMode("direct");
@@ -462,6 +506,12 @@ export function SendCard() {
 
   const showingCode = phase === "waiting-code" || phase === "waiting-peer" || phase === "connecting";
   const inFlight = phase === "transferring" || phase === "reconnecting";
+  const sendLabel =
+    items.length === 0
+      ? ""
+      : items.length === 1
+        ? items[0].path
+        : `${items.length} items (${formatBytes(totalSize(items))})`;
 
   // Only guards a live transfer - an idle tab closes without nagging.
   useUnloadGuard(inFlight);
@@ -469,6 +519,16 @@ export function SendCard() {
   return (
     <div className="card" {...(phase === "idle" || phase === "staged" ? getRootProps() : {})}>
       <input {...getInputProps()} />
+      {/* Hidden folder picker. webkitdirectory/directory are non-standard, so
+          spread them as plain attributes to satisfy the DOM typings. */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={onFolderPicked}
+        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+      />
 
       <AnimatePresence mode="wait">
         {phase === "idle" && (
@@ -487,17 +547,22 @@ export function SendCard() {
               >
                 <PlusIcon className="h-10 w-10" />
               </button>
-              <p className="muted">{isDragActive ? "Drop it here" : "Drag a file here, or click +"}</p>
+              <p className="muted">
+                {isDragActive ? "Drop them here" : "Drag files or folders here, or click +"}
+              </p>
+              <button type="button" className="linkish" onClick={chooseFolder}>
+                or choose a folder
+              </button>
             </div>
           </motion.div>
         )}
 
-        {phase === "staged" && file && (
+        {phase === "staged" && items.length > 0 && (
           <motion.div key="staged" {...fade} className="flex flex-col gap-4">
             <div className="flex items-start gap-3">
               <button
                 type="button"
-                aria-label="Choose file"
+                aria-label="Add files"
                 onClick={chooseFile}
                 className="cursor-pointer pt-0.5 text-accent transition-transform hover:scale-110"
               >
@@ -505,21 +570,35 @@ export function SendCard() {
               </button>
               <div className="min-w-0 flex-1">
                 <h2 className="card-title">Add more</h2>
-                <p className="muted mt-0.5">Total 1 file · {formatBytes(file.size)}</p>
+                <p className="muted mt-0.5">
+                  {items.length === 1 ? "1 item" : `${items.length} items`} ·{" "}
+                  {formatBytes(totalSize(items))}
+                  {!isSingleFile(items) && " · sent as a .zip"}
+                </p>
               </div>
               <button type="button" className="linkish pt-1" onClick={resetAll}>
                 Reset
               </button>
             </div>
 
-            <div className="min-h-[150px] rounded-md bg-[#fafafa] p-3.5">
-              <div className="flex items-baseline justify-between gap-3">
-                <span className="truncate text-[13px] text-subtle">{file.name}</span>
-                <span className="shrink-0 text-[13px] tabular-nums text-muted">
-                  {formatBytes(file.size)}
-                </span>
-              </div>
+            <div className="max-h-[150px] min-h-[150px] overflow-y-auto rounded-md bg-[#fafafa] p-3.5">
+              <ul className="flex flex-col gap-2">
+                {items.map((it) => (
+                  <li key={it.path} className="flex items-baseline justify-between gap-3">
+                    <span className="truncate text-[13px] text-subtle" title={it.path}>
+                      {it.path}
+                    </span>
+                    <span className="shrink-0 text-[13px] tabular-nums text-muted">
+                      {formatBytes(it.file.size)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
             </div>
+
+            <button type="button" className="linkish -mt-1 self-start" onClick={chooseFolder}>
+              + Add a folder
+            </button>
 
             {/*
               Two real modes, both peer-to-peer - they differ only in what the
@@ -649,7 +728,7 @@ export function SendCard() {
 
             <ConnectionBadge kind={connectionKind} safety={safety} />
 
-            <TransferProgress fileName={file?.name ?? ""} snapshot={snapshot} />
+            <TransferProgress fileName={sendLabel} snapshot={snapshot} />
 
             {phase === "reconnecting" && (
               <p className="muted text-center">
@@ -662,7 +741,7 @@ export function SendCard() {
         {phase === "done" && (
           <motion.div key="done" {...fade} className="flex flex-col gap-4">
             <h2 className="card-title">Transfer complete</h2>
-            <p className="muted">{file?.name} was delivered to the other device.</p>
+            <p className="muted">{sendLabel} was delivered to the other device.</p>
             <button type="button" className="btn-accent" onClick={resetAll}>
               Send another
             </button>

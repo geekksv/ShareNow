@@ -21,6 +21,12 @@ export type ServerMessage =
 
 // --- DataChannel control messages (distinct from signaling above) ---
 
+/** One entry in a multi-item transfer; `path` includes any subfolders. */
+export interface ManifestEntry {
+  path: string;
+  size: number;
+}
+
 export type ControlMessage =
   | {
       type: "transfer-meta";
@@ -29,6 +35,14 @@ export type ControlMessage =
       fileSize: number;
       fileLastModified: number;
       chunkSize: number;
+      /**
+       * Present only for a multi-item transfer (several files and/or a folder).
+       * The files stream back-to-back in this order and the receiver bundles
+       * them into a single .zip, recreating subfolders from each `path`. When
+       * absent, this is the single-file path (direct save, resumable) and
+       * fileName/fileSize describe that one file.
+       */
+      manifest?: { files: ManifestEntry[]; totalBytes: number };
     }
   | { type: "receiver-ready"; transferId: string }
   // Sent instead of `receiver-ready` when the receiver already holds part of

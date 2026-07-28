@@ -13,6 +13,7 @@
     "test:e2e": "node --test tests/e2e-transfer.test.mjs"
   },
   "devDependencies": {
+    "fflate": "^0.8.3",
     "playwright": "^1.56.0",
     "socket.io-client": "^4.8.3"
   }

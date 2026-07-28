@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { startSignalingServer, startStaticServer } from "./helpers/harness.mjs";
+import { unzipSync } from "fflate";
 import {
   instrumentPeerConnections,
   instrumentSendSizes,
@@ -17,6 +18,7 @@ import {
   openApp,
   stubReceiverPicker,
   stubSenderPicker,
+  stubSenderMultiFiles,
 } from "./helpers/browser.mjs";
 
 // Deliberately not multiples of the 16 KiB chunk size, so the short final
@@ -553,6 +555,74 @@ describe("end-to-end file transfer", () => {
         /does not match/i,
         `corruption went unreported - the checksum is decorative${failureContext()}`,
       );
+    } finally {
+      await senderCtx.close();
+      await receiverCtx.close();
+    }
+  });
+
+  it("sends multiple files and folders as one .zip, structure intact", async () => {
+    // Three items including nested paths and a duplicate top-level folder. The
+    // receiver has no File System Access API, so it takes the Service-Worker
+    // path and the .zip lands as a real download Playwright can read - then we
+    // unzip it in Node and check the structure, per-file bytes, and hashes.
+    diagnostics = [];
+    const specs = [
+      { path: "photos/a.jpg", size: 5000 + 123, seed: 0x1111 },
+      { path: "notes.txt", size: 11, seed: 0x2222 },
+      { path: "photos/sub/b.bin", size: 70000 + 7, seed: 0x3333 },
+    ];
+    const senderCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext({ acceptDownloads: true });
+    await stubSenderMultiFiles(senderCtx, specs);
+    await withoutFileSystemAccess(receiverCtx);
+
+    try {
+      const senderPage = await openApp(senderCtx, statics.origin, "sender-multi", diagnostics);
+      const receiverPage = await openApp(receiverCtx, statics.origin, "receiver-multi", diagnostics);
+
+      await senderPage.getByRole("button", { name: "Choose file" }).click();
+      // The staged card should report 3 items, sent as a .zip.
+      await senderPage.waitForFunction(
+        () => /3 items/.test(document.body.innerText) && /\.zip/.test(document.body.innerText),
+        undefined,
+        { timeout: 20_000 },
+      );
+      await senderPage.getByRole("button", { name: "Send", exact: true }).click();
+      await senderPage.waitForFunction(
+        () => /^\d{6}$/.test(document.querySelector(".code")?.textContent?.trim() ?? ""),
+        undefined,
+        { timeout: 20_000 },
+      );
+      const code = (await senderPage.locator(".code").textContent()).trim();
+
+      const downloadPromise = receiverPage.waitForEvent("download", { timeout: 120_000 });
+      await receiverPage.getByPlaceholder("Input key").fill(code);
+      await receiverPage.getByRole("button", { name: "Connect" }).click();
+
+      const download = await downloadPromise;
+      assert.match(download.suggestedFilename(), /\.zip$/, `expected a .zip download${failureContext()}`);
+      const zipBytes = await readFile(await download.path());
+      const files = unzipSync(new Uint8Array(zipBytes));
+
+      const names = Object.keys(files).sort();
+      assert.deepEqual(
+        names,
+        ["notes.txt", "photos/a.jpg", "photos/sub/b.bin"],
+        `zip entries/structure wrong${failureContext()}`,
+      );
+
+      const srcFiles = await senderPage.evaluate(() => window.__test.srcFiles);
+      for (const src of srcFiles) {
+        const got = files[src.path];
+        assert.ok(got, `missing entry ${src.path}${failureContext()}`);
+        assert.equal(got.length, src.size, `size mismatch for ${src.path}${failureContext()}`);
+        assert.equal(
+          createHash("sha256").update(got).digest("hex"),
+          src.hash,
+          `content mismatch for ${src.path}${failureContext()}`,
+        );
+      }
     } finally {
       await senderCtx.close();
       await receiverCtx.close();

@@ -59,6 +59,7 @@ was ever kept.
 
 - **Unlimited file size.** Both sides stream to and from disk; neither ever holds more than a few
   MB in memory, so a 100 GB transfer uses about as much RAM as a 100 MB one.
+- **Multiple files & folders.** Send a batch of files or a whole folder in one go; the receiver gets a single `.zip` with the folder structure intact, streamed in store mode so it works in every browser and stays flat in memory even for huge sets.
 - **Two ways to pair.** *Direct* leads with a 6-digit key to read aloud; *Link* leads with a
   9-character share URL that connects the recipient with nothing to type. Both are peer-to-peer —
   they differ only in which door you hand over.

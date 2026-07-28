@@ -1,7 +1,9 @@
 import { TRANSFER_COMPLETE_SENTINEL, WRITE_BATCH_SIZE, decodeCancel } from "./protocol";
+import type { ManifestEntry } from "./protocol";
 import type { BufferedControlChannel } from "./buffered-channel";
 import type { FileSink, RequestSink } from "./file-sink";
 import { TransferCancelled } from "./send-pipeline";
+import { ZipStreamWriter, zipName } from "./zip-sink";
 
 export interface ReceiveProgress {
   receivedBytes: number;
@@ -12,13 +14,16 @@ export interface TransferMeta {
   transferId: string;
   fileName: string;
   fileSize: number;
+  /** Present for a multi-item transfer; drives the zip bundling. */
+  manifest?: { files: ManifestEntry[]; totalBytes: number };
 }
 
 /**
  * Thrown when the channel dies mid-transfer with bytes already committed.
  *
  * Carries the sink so the caller can decide whether a resume is even possible
- * — only the File System Access sink can be reopened and appended to.
+ * — only the File System Access sink can be reopened and appended to, and only
+ * for a single-file transfer.
  */
 export class TransferInterrupted extends Error {
   readonly bytesWritten: number;
@@ -41,9 +46,22 @@ export interface ReceiveOptions {
   onBytes?: (chunk: Uint8Array) => void;
 }
 
+/** Common surface of a single-file sink and the multi-file zip writer. */
+interface WriteTarget {
+  write(bytes: Uint8Array): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+}
+
 /**
- * Streams incoming chunks straight to the sink. Nothing is accumulated beyond
- * one write batch, which is what keeps a 100GB receive within a few MB of RAM.
+ * Streams incoming chunks straight to disk. Nothing is accumulated beyond one
+ * write batch, which is what keeps a 100GB receive within a few MB of RAM.
+ *
+ * Single-file transfers write the bytes directly to the sink (resumable).
+ * Multi-item transfers (meta carries a manifest) pipe the same byte stream
+ * through a streaming zip that recreates the files/folders as one .zip; those
+ * are not resumable. Either way the raw payload is hashed for end-to-end
+ * verification, independent of the container.
  */
 export async function receiveFile(
   control: BufferedControlChannel,
@@ -55,9 +73,21 @@ export async function receiveFile(
   // Always consumed, including on resume: the sender re-announces the file on
   // every attempt, and leaving it unread would strand it in the queue.
   const meta = await waitForMeta(control);
+  const manifest = meta.manifest;
+  const totalBytes = manifest ? manifest.totalBytes : meta.fileSize;
 
   const resuming = options.resume;
-  const sink = resuming ? resuming.sink : await requestSink({ fileName: meta.fileName, fileSize: meta.fileSize });
+  const sink = resuming
+    ? resuming.sink
+    : await requestSink(
+        manifest
+          ? { fileName: zipName(manifest.files), fileSize: manifest.totalBytes }
+          : { fileName: meta.fileName, fileSize: meta.fileSize },
+      );
+
+  // For a multi-item transfer the bytes flow through a streaming zip; for a
+  // single file they go straight to the sink.
+  const target: WriteTarget = manifest ? new ZipStreamWriter(sink, manifest.files) : sink;
   let writtenBytes = resuming ? resuming.fromOffset : 0;
 
   return await new Promise<string | null>((resolve, reject) => {
@@ -88,10 +118,10 @@ export async function receiveFile(
             merged.set(piece, at);
             at += piece.byteLength;
           }
-          await sink.write(merged);
+          await target.write(merged);
           options.onBytes?.(merged);
           writtenBytes += total;
-          onProgress({ receivedBytes: writtenBytes, totalBytes: meta.fileSize });
+          onProgress({ receivedBytes: writtenBytes, totalBytes });
         })
         .catch(reject);
     };
@@ -101,7 +131,7 @@ export async function receiveFile(
         sawSentinel = true;
         flush();
         writeQueue
-          .then(() => sink.close())
+          .then(() => target.close())
           .then(async () => {
             settled = true;
             resolve(await waitForDigest(control, meta.transferId));
@@ -118,7 +148,7 @@ export async function receiveFile(
         settled = true;
         flush();
         writeQueue
-          .then(() => sink.abort())
+          .then(() => target.abort())
           .catch(() => {})
           .then(() => reject(new TransferCancelled(cancelled.by, cancelled.reason)));
         return;
@@ -138,9 +168,18 @@ export async function receiveFile(
       settled = true;
       flush();
       writeQueue
-        .then(() => sink.abort())
+        .then(() => target.abort())
         .catch(() => {})
-        .then(() => reject(new TransferInterrupted(writtenBytes, meta, sink)));
+        .then(() =>
+          reject(
+            // A zip stream can't be reopened and appended, so a multi-item
+            // transfer can't resume - surface a plain error the caller treats
+            // as a fresh failure rather than the resumable TransferInterrupted.
+            manifest
+              ? new Error("Connection lost — multi-file transfers can't resume. Please start again.")
+              : new TransferInterrupted(writtenBytes, meta, sink),
+          ),
+        );
     };
 
     data.addEventListener("message", onMessage);
@@ -148,14 +187,15 @@ export async function receiveFile(
     data.addEventListener("error", onChannelLost, { once: true });
 
     // Only now - listener attached, destination open - is it safe for the
-    // sender to start pushing bytes.
+    // sender to start pushing bytes. Multi-item is not resumable, so it always
+    // starts fresh.
     control.send(
-      resuming
+      resuming && !manifest
         ? { type: "resume-request", transferId: meta.transferId, fromOffset: writtenBytes }
         : { type: "receiver-ready", transferId: meta.transferId },
     );
 
-    onProgress({ receivedBytes: writtenBytes, totalBytes: meta.fileSize });
+    onProgress({ receivedBytes: writtenBytes, totalBytes });
   });
 }
 
@@ -164,7 +204,12 @@ function waitForMeta(control: BufferedControlChannel): Promise<TransferMeta> {
   // destination exists and the data listener is live.
   return control.waitFor((m) => m.type === "transfer-meta").then((m) => {
     const meta = m as Extract<typeof m, { type: "transfer-meta" }>;
-    return { transferId: meta.transferId, fileName: meta.fileName, fileSize: meta.fileSize };
+    return {
+      transferId: meta.transferId,
+      fileName: meta.fileName,
+      fileSize: meta.fileSize,
+      manifest: meta.manifest,
+    };
   });
 }
 

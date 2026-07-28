@@ -146,6 +146,61 @@ export async function stubSenderPicker(context, { size, seed = 0x5a17c0de, fileN
 }
 
 /**
+ * Fake "open file" picker returning SEVERAL files with relative paths (a
+ * multi-item / folder selection). Each file's `webkitRelativePath` carries its
+ * path so the app preserves subfolders. Records the per-file SHA-256 and the
+ * whole-set SHA-256 (over the concatenated payload, in order) for the test to
+ * verify the delivered .zip against.
+ *
+ * `specs`: [{ path, size, seed }].
+ */
+export async function stubSenderMultiFiles(context, specs) {
+  await context.addInitScript((specs) => {
+    const toHex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const makeBytes = (len, seed) => {
+      const out = new Uint8Array(len);
+      let s = seed >>> 0;
+      for (let i = 0; i < len; i++) {
+        s ^= s << 13; s >>>= 0;
+        s ^= s >>> 17;
+        s ^= s << 5;  s >>>= 0;
+        out[i] = s & 0xff;
+      }
+      return out;
+    };
+
+    window.__test = window.__test || {};
+    window.showSaveFilePicker = window.showSaveFilePicker || (async () => {
+      throw new Error("not used on sender");
+    });
+    window.showOpenFilePicker = async () => {
+      const handles = specs.map((spec) => {
+        const bytes = makeBytes(spec.size, spec.seed);
+        const name = spec.path.split("/").pop();
+        const file = new File([bytes], name, { type: "application/octet-stream" });
+        Object.defineProperty(file, "webkitRelativePath", { value: spec.path });
+        return { kind: "file", name, path: spec.path, bytes, getFile: async () => file };
+      });
+
+      const total = handles.reduce((n, h) => n + h.bytes.length, 0);
+      const flat = new Uint8Array(total);
+      let at = 0;
+      for (const h of handles) { flat.set(h.bytes, at); at += h.bytes.length; }
+
+      window.__test.srcFiles = await Promise.all(
+        handles.map(async (h) => ({
+          path: h.path,
+          size: h.bytes.length,
+          hash: toHex(await crypto.subtle.digest("SHA-256", h.bytes)),
+        })),
+      );
+      window.__test.srcHash = toHex(await crypto.subtle.digest("SHA-256", flat));
+      return handles.map((h) => ({ kind: "file", name: h.name, getFile: h.getFile }));
+    };
+  }, specs);
+}
+
+/**
  * Fake "save file" picker backed by an in-memory file that models real
  * FileSystemWritableFileStream semantics - specifically that
  * `createWritable()` TRUNCATES unless `keepExistingData: true` is passed, and

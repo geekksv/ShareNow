@@ -103,50 +103,11 @@ export async function sendFile(
     let sentBytes = fromOffset;
     onProgress({ sentBytes, totalBytes: file.size });
 
-    const readBlock = (start: number): Promise<ArrayBuffer> | null => {
-      if (start >= file.size) return null;
-      return file.slice(start, Math.min(start + READ_BLOCK_SIZE, file.size)).arrayBuffer();
-    };
-
-    let blockStart = fromOffset;
-    // Prefetch: the next block is read while the current one is being sent, so
-    // disk I/O overlaps the network instead of alternating with it.
-    let pending = readBlock(blockStart);
-
-    while (pending) {
-      checkStop();
-
-      const block = new Uint8Array(await pending);
-      const nextStart = blockStart + block.byteLength;
-      pending = readBlock(nextStart);
-
-      for (let offset = 0; offset < block.byteLength; offset += chunkSize) {
-        checkStop();
-
-        // `while`, not `if`: a single bufferedamountlow event only proves the
-        // queue dipped below the threshold at that instant, not that it is
-        // still below it now.
-        while (data.bufferedAmount > HIGH_WATER_MARK) {
-          await waitForBufferedAmountLow(data);
-          checkStop();
-          if (data.readyState !== "open") throw new Error("Connection closed mid-transfer.");
-        }
-
-        if (data.readyState !== "open") throw new Error("Connection closed mid-transfer.");
-
-        const end = Math.min(offset + chunkSize, block.byteLength);
-        // slice() copies, which matters: send() is asynchronous underneath and
-        // a subarray view would alias a buffer we are about to reuse.
-        const piece = block.slice(offset, end);
-        onBytes?.(piece);
-        data.send(piece.buffer);
-
-        sentBytes += end - offset;
-        onProgress({ sentBytes, totalBytes: file.size });
-      }
-
-      blockStart = nextStart;
-    }
+    await streamFileBlocks(file, fromOffset, chunkSize, data, checkStop, (piece) => {
+      onBytes?.(piece);
+      sentBytes += piece.byteLength;
+      onProgress({ sentBytes, totalBytes: file.size });
+    });
 
     // Digest first, sentinel last. The receiver needs the expected hash in
     // hand before completion fires, and the sentinel must stay the final
@@ -156,6 +117,140 @@ export async function sendFile(
     }
 
     // On the data channel, not control - see TRANSFER_COMPLETE_SENTINEL.
+    data.send(TRANSFER_COMPLETE_SENTINEL);
+  } finally {
+    data.removeEventListener("message", onPeerMessage);
+  }
+}
+
+/**
+ * Streams one file over `data` from `fromOffset`, in READ_BLOCK_SIZE reads
+ * sliced into connection-sized messages, with backpressure. Calls `onPiece`
+ * with each wire chunk (a copied Uint8Array) so the caller can hash and account
+ * for progress. Sends no meta/digest/sentinel - that's the caller's job. Shared
+ * by sendFile (single) and sendFiles (multi) so both use the exact same,
+ * tuned loop.
+ */
+async function streamFileBlocks(
+  file: File,
+  fromOffset: number,
+  chunkSize: number,
+  data: RTCDataChannel,
+  checkStop: () => void,
+  onPiece: (piece: Uint8Array) => void,
+): Promise<void> {
+  const readBlock = (start: number): Promise<ArrayBuffer> | null => {
+    if (start >= file.size) return null;
+    return file.slice(start, Math.min(start + READ_BLOCK_SIZE, file.size)).arrayBuffer();
+  };
+
+  let blockStart = fromOffset;
+  // Prefetch: the next block is read while the current one is being sent, so
+  // disk I/O overlaps the network instead of alternating with it.
+  let pending = readBlock(blockStart);
+
+  while (pending) {
+    checkStop();
+
+    const block = new Uint8Array(await pending);
+    const nextStart = blockStart + block.byteLength;
+    pending = readBlock(nextStart);
+
+    for (let offset = 0; offset < block.byteLength; offset += chunkSize) {
+      checkStop();
+
+      // `while`, not `if`: a single bufferedamountlow event only proves the
+      // queue dipped below the threshold at that instant, not that it is still
+      // below it now.
+      while (data.bufferedAmount > HIGH_WATER_MARK) {
+        await waitForBufferedAmountLow(data);
+        checkStop();
+        if (data.readyState !== "open") throw new Error("Connection closed mid-transfer.");
+      }
+
+      if (data.readyState !== "open") throw new Error("Connection closed mid-transfer.");
+
+      const end = Math.min(offset + chunkSize, block.byteLength);
+      // slice() copies, which matters: send() is asynchronous underneath and a
+      // subarray view would alias a buffer we are about to reuse.
+      const piece = block.slice(offset, end);
+      onPiece(piece);
+      data.send(piece.buffer);
+    }
+
+    blockStart = nextStart;
+  }
+}
+
+/** A file plus its path within the transfer (subfolders included). */
+export interface OutgoingFile {
+  file: File;
+  path: string;
+}
+
+/**
+ * Streams several files (and/or a folder) as one transfer: a manifest, then
+ * each file's bytes back-to-back, then the whole-set digest and the completion
+ * sentinel. The receiver bundles them into a single .zip. Not resumable - see
+ * receive-pipeline.
+ */
+export async function sendFiles(
+  files: OutgoingFile[],
+  transferId: string,
+  control: BufferedControlChannel,
+  data: RTCDataChannel,
+  onProgress: (progress: SendProgress) => void,
+  options: SendOptions = {},
+): Promise<void> {
+  const { maxMessageSize, abortSignal, onBytes, digest } = options;
+  const chunkSize = pickChunkSize(maxMessageSize);
+  const totalBytes = files.reduce((n, f) => n + f.file.size, 0);
+
+  data.bufferedAmountLowThreshold = LOW_WATER_MARK;
+
+  let peerCancel: TransferCancelled | null = null;
+  const onPeerMessage = (ev: MessageEvent) => {
+    const info = decodeCancel(ev.data);
+    if (info) peerCancel = new TransferCancelled(info.by, info.reason);
+  };
+  data.addEventListener("message", onPeerMessage);
+
+  const checkStop = () => {
+    if (peerCancel) throw peerCancel;
+    if (abortSignal?.aborted) throw new DOMException("Transfer aborted", "AbortError");
+  };
+
+  try {
+    control.send({
+      type: "transfer-meta",
+      transferId,
+      fileName: `${files.length} files`, // cosmetic; receiver names the zip from the manifest
+      fileSize: totalBytes,
+      fileLastModified: 0,
+      chunkSize,
+      manifest: { files: files.map((f) => ({ path: f.path, size: f.file.size })), totalBytes },
+    });
+
+    // Same load-bearing block as single-file: don't push bytes until the
+    // receiver has a destination open and a listener attached. Multi-item is
+    // not resumable, so the offset is always 0.
+    await waitForReceiverIntent(control, transferId, data);
+    checkStop();
+
+    let sentBytes = 0;
+    onProgress({ sentBytes, totalBytes });
+
+    for (const { file } of files) {
+      await streamFileBlocks(file, 0, chunkSize, data, checkStop, (piece) => {
+        onBytes?.(piece);
+        sentBytes += piece.byteLength;
+        onProgress({ sentBytes, totalBytes });
+      });
+    }
+
+    if (digest) {
+      control.send({ type: "file-digest", transferId, sha256: await digest() });
+    }
     data.send(TRANSFER_COMPLETE_SENTINEL);
   } finally {
     data.removeEventListener("message", onPeerMessage);
