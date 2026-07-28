@@ -4,29 +4,21 @@ import { safetyCode } from "./hasher";
 import type { SignalingClient } from "./signaling-client";
 import { BufferedControlChannel } from "./buffered-channel";
 
-// STUN first. Direct peer-to-peer hole-punching is what makes this app free to
+// STUN only. Direct peer-to-peer hole-punching is what makes this app free to
 // run: when it succeeds - the common case on home and mobile networks - no
-// server sees a single file byte.
+// server sees a single file byte, and STUN is all that path needs.
 //
-// The Open Relay Project TURN entries are a fallback for symmetric-NAT and
-// restrictive-firewall cases where STUN cannot find a direct path. It is
-// genuinely free with no signup, but it is a shared community pool (roughly
-// 20GB/month across ALL of its free users worldwide, not per-app). Treat it as
-// "unsticks a connection that would otherwise never form", never as bandwidth
-// for actually relaying 100GB. A transfer that needs relaying at that scale
-// should fail with a clear message rather than silently crawl.
+// There is deliberately no TURN relay baked in here. Networks that block a
+// direct path (AP/client isolation, no NAT hairpinning) can only connect
+// through a relay, and a relay needs credentials that must not live in the
+// repo - so TURN is supplied at runtime via config.json's `iceServers`, which
+// the backend fills from environment variables. Without one, a blocked network
+// fails with a clear, retryable message rather than a hardcoded relay that has
+// quietly stopped working. See DEPLOY.md.
 export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
   { urls: "stun:stun.cloudflare.com:3478" },
-  { urls: "stun:openrelay.metered.ca:80" },
-  { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
-  { urls: "turn:openrelay.metered.ca:443", username: "openrelayproject", credential: "openrelayproject" },
-  {
-    urls: "turn:openrelay.metered.ca:443?transport=tcp",
-    username: "openrelayproject",
-    credential: "openrelayproject",
-  },
 ];
 
 export interface TransportChannels {

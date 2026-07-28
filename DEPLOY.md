@@ -83,36 +83,39 @@ covering exactly that.
 
 ---
 
-## Reliable cross-network connections (optional TURN)
+## Reliable cross-network connections (TURN)
 
-Most transfers connect directly, peer-to-peer, and no server sees a byte. But some networks —
-typically a phone on mobile data talking to a laptop on Wi-Fi behind a strict NAT/firewall — can
-only connect through a **TURN relay**. ShareNow ships with the free community Open Relay pool as a
-best-effort fallback, but it is a tiny shared quota and is often unavailable, so those connections
-can fail with *"Couldn't connect to the other device."*
+Most transfers connect directly, peer-to-peer, and no server sees a byte. But some networks — a
+phone on mobile data talking to a laptop on Wi-Fi behind a strict NAT/firewall, or even two devices
+on the *same* Wi-Fi that has client isolation on — can only connect through a **TURN relay**.
+Without one, those connections fail with *"Couldn't connect to the other device."*
 
-To make cross-network connections reliable, add your own TURN server to `config.json`. When
-`iceServers` is present it **replaces** the built-in defaults, so include STUN too:
+TURN needs credentials, which must never be committed. So the backend builds the browser's ICE
+config from **environment variables** and serves it at `/config.json`; nothing sensitive lives in
+the repo. Set these in Render → your service → **Environment**:
 
-```json
-{
-  "signalingUrl": "",
-  "iceServers": [
-    { "urls": "stun:stun.l.google.com:19302" },
-    {
-      "urls": ["turn:your-turn-host:3478", "turn:your-turn-host:3478?transport=tcp"],
-      "username": "YOUR_USERNAME",
-      "credential": "YOUR_CREDENTIAL"
-    }
-  ]
-}
+| Key | Value |
+|---|---|
+| `TURN_USERNAME` | the username from your TURN account |
+| `TURN_CREDENTIAL` | the credential (password) from your TURN account |
+
+That is enough — the backend adds STUN and the standard relay ports (80, 443, and TLS 443, which
+punches through almost any firewall) automatically. The relay host defaults to metered.ca's shared
+relay; override it with `TURN_HOST` if you use a different provider on the same scheme.
+
+A free [metered.ca](https://dashboard.metered.ca/) account (50 GB/month, no card) gives you a
+username and credential in a minute. On the dashboard, **TURN Server** shows them.
+
+**Using a different provider?** Set `ICE_SERVERS` to a full JSON array instead — it is served
+verbatim and takes precedence over the `TURN_*` vars:
+
+```
+ICE_SERVERS=[{"urls":"stun:stun.l.google.com:19302"},{"urls":["turn:host:3478","turns:host:5349?transport=tcp"],"username":"U","credential":"C"}]
 ```
 
-A free [metered.ca](https://www.metered.ca/tools/openrelay/) account (50 GB/month) gives you a real
-key in a minute; [Cloudflare Calls](https://developers.cloudflare.com/calls/turn/) and a self-hosted
-[coturn](https://github.com/coturn/coturn) are the other common options. Edit `config.json`, redeploy
-(it's a static file — no rebuild needed), and reload. Relayed transfers show **Relayed** on the
-card, so you can confirm it's being used.
+After setting the vars, redeploy. Relayed transfers show **Relayed** on the transfer card, so you
+can confirm it's being used. Relaying happens only when a direct path can't form — most transfers
+stay peer-to-peer and never touch the quota.
 
 ---
 

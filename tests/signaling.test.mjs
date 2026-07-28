@@ -264,3 +264,73 @@ describe("signaling server", () => {
     }
   });
 });
+
+describe("runtime config endpoint", () => {
+  it("omits iceServers when no TURN is configured", async () => {
+    const s = await startSignalingServer();
+    try {
+      const res = await fetch(`${s.url}/config.json`);
+      assert.equal(res.status, 200);
+      const cfg = await res.json();
+      assert.equal(cfg.signalingUrl, "");
+      assert.equal(cfg.iceServers, undefined, "no relay unless one is configured");
+    } finally {
+      await s.stop();
+    }
+  });
+
+  it("builds ICE servers from TURN_USERNAME / TURN_CREDENTIAL, credentials never in the repo", async () => {
+    const s = await startSignalingServer({
+      env: { TURN_USERNAME: "u-abc123", TURN_CREDENTIAL: "c-secret456" },
+    });
+    try {
+      const cfg = await (await fetch(`${s.url}/config.json`)).json();
+      assert.ok(Array.isArray(cfg.iceServers) && cfg.iceServers.length > 0, "iceServers should be present");
+
+      const turns = cfg.iceServers.filter((x) => /^turns?:/.test(String(x.urls)));
+      assert.ok(turns.length >= 1, "should include TURN entries");
+      assert.ok(
+        turns.every((x) => x.username === "u-abc123" && x.credential === "c-secret456"),
+        "every TURN entry should carry the configured credentials",
+      );
+      assert.ok(
+        cfg.iceServers.some((x) => /^stun:/.test(String(x.urls))),
+        "STUN must still be offered so direct connections take the fast path",
+      );
+      assert.ok(
+        cfg.iceServers.some((x) => String(x.urls).startsWith("turns:")),
+        "the TLS relay port (turns:) is what punches through strict firewalls",
+      );
+    } finally {
+      await s.stop();
+    }
+  });
+
+  it("serves ICE_SERVERS JSON verbatim, taking precedence over the TURN_* convenience", async () => {
+    const custom = [{ urls: "turn:relay.example.net:3478", username: "x", credential: "y" }];
+    const s = await startSignalingServer({
+      env: { ICE_SERVERS: JSON.stringify(custom), TURN_USERNAME: "ignored", TURN_CREDENTIAL: "ignored" },
+    });
+    try {
+      const cfg = await (await fetch(`${s.url}/config.json`)).json();
+      assert.deepEqual(cfg.iceServers, custom);
+    } finally {
+      await s.stop();
+    }
+  });
+
+  it("ignores malformed ICE_SERVERS and falls through to TURN_*", async () => {
+    const s = await startSignalingServer({
+      env: { ICE_SERVERS: "{ not json", TURN_USERNAME: "u", TURN_CREDENTIAL: "c" },
+    });
+    try {
+      const cfg = await (await fetch(`${s.url}/config.json`)).json();
+      assert.ok(
+        cfg.iceServers?.some((x) => x.username === "u" && x.credential === "c"),
+        "bad JSON should not wipe out a usable TURN fallback",
+      );
+    } finally {
+      await s.stop();
+    }
+  });
+});

@@ -28,9 +28,70 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? "")
 
 const corsOrigin = ALLOWED_ORIGINS.length > 0 ? ALLOWED_ORIGINS : true;
 
+/**
+ * ICE servers for the browsers, assembled from the environment so no TURN
+ * credential is ever committed to the repo.
+ *
+ * Two ways to set them, checked in order:
+ *   1. ICE_SERVERS - a full JSON array, pasted verbatim (any provider).
+ *   2. TURN_USERNAME + TURN_CREDENTIAL - the two secret values from a
+ *      metered.ca (or compatible) TURN account. The public host defaults to
+ *      metered's shared relay and can be overridden with TURN_HOST. STUN is
+ *      included automatically so direct connections still take the fast path.
+ *
+ * Returns null when nothing is configured, in which case the frontend falls
+ * back to its built-in STUN defaults (direct connections only).
+ */
+function iceServersFromEnv() {
+  const raw = process.env.ICE_SERVERS?.trim();
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      console.warn("ICE_SERVERS is not a non-empty JSON array; ignoring it.");
+    } catch (err) {
+      console.warn(`ICE_SERVERS is not valid JSON; ignoring it (${err.message}).`);
+    }
+  }
+
+  const username = process.env.TURN_USERNAME?.trim();
+  const credential = process.env.TURN_CREDENTIAL?.trim();
+  if (username && credential) {
+    const host = process.env.TURN_HOST?.trim() || "global.relay.metered.ca";
+    return [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun.cloudflare.com:3478" },
+      { urls: `stun:${host}:80` },
+      { urls: `turn:${host}:80`, username, credential },
+      { urls: `turn:${host}:80?transport=tcp`, username, credential },
+      { urls: `turn:${host}:443`, username, credential },
+      { urls: `turns:${host}:443?transport=tcp`, username, credential },
+    ];
+  }
+
+  return null;
+}
+
+// Built once at startup: the environment does not change under a running
+// process, so there is nothing to re-read per request.
+const ICE_SERVERS = iceServersFromEnv();
+const RUNTIME_CONFIG = {
+  signalingUrl: process.env.SIGNALING_URL?.trim() ?? "",
+  ...(ICE_SERVERS ? { iceServers: ICE_SERVERS } : {}),
+};
+if (ICE_SERVERS) console.log(`serving ${ICE_SERVERS.length} ICE servers from the environment`);
+
 const app = express();
 app.use(cors({ origin: corsOrigin }));
 app.get("/healthz", (_req, res) => res.type("text/plain").send("ok"));
+
+// Serve the runtime config from the environment, ahead of the static file of
+// the same name in the built frontend, so the deployed TURN credentials never
+// live in the repo. In development Vite serves public/config.json instead.
+app.get("/config.json", (_req, res) => {
+  res.setHeader("cache-control", "no-store");
+  res.json(RUNTIME_CONFIG);
+});
 
 // Optionally serve the built frontend from this same process, so a deployment
 // can be a single origin: no CORS, and one URL to hand out. Skipped silently
