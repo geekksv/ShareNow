@@ -66,8 +66,8 @@ export default function App() {
 
       <footer className="relative px-6 py-8">
         <p className="muted mx-auto max-w-[60ch] text-center leading-relaxed">
-          Both devices need to be online at the same time. Sending works in any browser; Chrome and
-          Edge additionally get resumable, choose-your-own-location downloads.
+          Both devices need to be online at the same time. Sending and receiving work in any modern
+          browser; received files download straight to your Downloads folder.
         </p>
       </footer>
     </div>

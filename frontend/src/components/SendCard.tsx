@@ -195,6 +195,8 @@ export function SendCard() {
   // mistaken for a network fault.
   const cancelledByUsRef = useRef(false);
   const hasherRef = useRef<StreamingHasher | null>(null);
+  // Optional ICE servers from config.json; undefined uses the built-in defaults.
+  const iceServersRef = useRef<RTCIceServer[] | undefined>(undefined);
 
   // Drives the "Expires in mm:ss" countdown while a code is on screen.
   useEffect(() => {
@@ -231,7 +233,7 @@ export function SendCard() {
 
     try {
       setPhase("connecting");
-      const transport = new WebRtcTransport(signaling, currentCode, "sender");
+      const transport = new WebRtcTransport(signaling, currentCode, "sender", iceServersRef.current);
       transportRef.current = transport;
 
       const { control, data } = await transport.connect();
@@ -344,6 +346,7 @@ export function SendCard() {
 
     try {
       const config = await loadConfig();
+      iceServersRef.current = config.iceServers;
       const signaling = new SignalingClient(config.signalingUrl);
       signalingRef.current = signaling;
 

@@ -1,7 +1,11 @@
 // Full end-to-end transfer tests: two real browser contexts, the real
 // production build, the real signaling server, a real RTCPeerConnection
 // negotiated over real ICE, and a byte-for-byte SHA-256 comparison of what was
-// sent against what was written to the receiver's file.
+// sent against the real browser download the receiver produced.
+//
+// The receiver always streams incoming bytes into a normal browser download
+// (straight to Downloads, no save dialog), so every receiver-side check reads
+// the actual delivered file that Playwright captured - not an in-page stub.
 
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -12,11 +16,11 @@ import { unzipSync } from "fflate";
 import {
   instrumentPeerConnections,
   instrumentSendSizes,
+  instrumentSwChunks,
   launchBrowser,
   makePayload,
   withoutFileSystemAccess,
   openApp,
-  stubReceiverPicker,
   stubSenderPicker,
   stubSenderMultiFiles,
 } from "./helpers/browser.mjs";
@@ -35,30 +39,35 @@ function failureContext() {
   return diagnostics.length ? `\nPage diagnostics:\n${diagnostics.join("\n")}` : "";
 }
 
-async function pairAndStart(senderPage, receiverPage) {
-  // The file is staged first (name + size shown), then explicitly sent - the
-  // sender picks a file, reviews it, and presses Send.
+/** Stages a file on the sender and returns the 6-digit pairing code it shows. */
+async function stageAndGetCode(senderPage) {
   await senderPage.getByRole("button", { name: "Choose file" }).click();
   await senderPage.getByRole("button", { name: "Send", exact: true }).click();
-
   await senderPage.waitForFunction(
     () => /^\d{6}$/.test(document.querySelector(".code")?.textContent?.trim() ?? ""),
     undefined,
     { timeout: 20_000 },
   );
-  const code = (await senderPage.locator(".code").textContent()).trim();
+  return (await senderPage.locator(".code").textContent()).trim();
+}
 
+async function connectReceiver(receiverPage, code) {
   await receiverPage.getByPlaceholder("Input key").fill(code);
   await receiverPage.getByRole("button", { name: "Connect" }).click();
+}
+
+/** Stages, pairs, and returns the code - the shared open of most tests. */
+async function pairAndStart(senderPage, receiverPage) {
+  const code = await stageAndGetCode(senderPage);
+  await connectReceiver(receiverPage, code);
   return code;
 }
 
 /** Opens both pages and pairs them, leaving contexts for the caller to close. */
 async function startPair({ payloadBytes = PAYLOAD_BYTES } = {}) {
   const senderCtx = await browser.newContext();
-  const receiverCtx = await browser.newContext();
+  const receiverCtx = await browser.newContext({ acceptDownloads: true });
   await stubSenderPicker(senderCtx, { size: payloadBytes });
-  await stubReceiverPicker(receiverCtx, {});
   const senderPage = await openApp(senderCtx, statics.origin, "sender", diagnostics);
   const receiverPage = await openApp(receiverCtx, statics.origin, "receiver", diagnostics);
   await pairAndStart(senderPage, receiverPage);
@@ -78,20 +87,37 @@ async function finishTransfer(senderPage, receiverPage, timeoutMs = 120_000) {
   );
 }
 
+/**
+ * Reads the SHA-256 and size of a delivered download.
+ *
+ * `download.path()` resolves only once the streamed download has finished, so
+ * awaiting it also waits out the transfer.
+ */
+async function digestDownload(download) {
+  const filePath = await download.path();
+  assert.ok(filePath, `no download was produced${failureContext()}`);
+  const bytes = await readFile(filePath);
+  return {
+    size: bytes.length,
+    hash: createHash("sha256").update(bytes).digest("hex"),
+    suggestedFilename: download.suggestedFilename(),
+  };
+}
+
 async function runTransfer({
   payloadBytes = PAYLOAD_BYTES,
-  pickerDelayMs = 0,
   timeoutMs = 120_000,
   origin = null,
   onTransferring = null,
+  countChunks = false,
 } = {}) {
   const senderCtx = await browser.newContext();
-  const receiverCtx = await browser.newContext();
+  const receiverCtx = await browser.newContext({ acceptDownloads: true });
   await instrumentPeerConnections(senderCtx);
   await instrumentPeerConnections(receiverCtx);
   await instrumentSendSizes(senderCtx);
+  if (countChunks) await instrumentSwChunks(receiverCtx);
   await stubSenderPicker(senderCtx, { size: payloadBytes });
-  await stubReceiverPicker(receiverCtx, { pickerDelayMs });
 
   const target = origin ?? statics.origin;
 
@@ -99,25 +125,26 @@ async function runTransfer({
     const senderPage = await openApp(senderCtx, target, "sender", diagnostics);
     const receiverPage = await openApp(receiverCtx, target, "receiver", diagnostics);
 
-    const code = await pairAndStart(senderPage, receiverPage);
+    const code = await stageAndGetCode(senderPage);
 
+    // Arm the download listener before connecting: the streamed download begins
+    // near the start of the transfer, well before it completes.
+    const downloadPromise = receiverPage.waitForEvent("download", { timeout: timeoutMs });
+    await connectReceiver(receiverPage, code);
+
+    const download = await downloadPromise;
+    // Mid-flight manipulation (sever the PC, kill signaling) happens after the
+    // download has started but before it finishes.
     if (onTransferring) await onTransferring({ senderPage, receiverPage, code });
 
+    const dst = await digestDownload(download);
+
     // Both sides must independently report completion.
-    await senderPage.waitForFunction(
-      () => document.body.innerText.includes("Transfer complete"),
-      undefined,
-      { timeout: timeoutMs },
-    );
-    await receiverPage.waitForFunction(
-      () => document.body.innerText.includes("Transfer complete"),
-      undefined,
-      { timeout: timeoutMs },
-    );
+    await finishTransfer(senderPage, receiverPage, timeoutMs);
 
     const src = await senderPage.evaluate(() => window.__test);
-    const dst = await receiverPage.evaluate(() => window.__test);
-    return { code, src, dst };
+    const receiverTest = await receiverPage.evaluate(() => window.__test);
+    return { code, src, dst, swChunkCount: receiverTest?.swChunkCount };
   } finally {
     await senderCtx.close();
     await receiverCtx.close();
@@ -144,27 +171,12 @@ describe("end-to-end file transfer", () => {
     assert.match(code, /^\d{6}$/, "sender should display a 6-digit pairing code");
     assert.equal(src.srcSize, PAYLOAD_BYTES, `sender read the whole file${failureContext()}`);
     assert.equal(
-      dst.dstSize,
+      dst.size,
       PAYLOAD_BYTES,
-      `receiver wrote ${dst.dstSize} of ${PAYLOAD_BYTES} bytes - data was lost${failureContext()}`,
+      `receiver downloaded ${dst.size} of ${PAYLOAD_BYTES} bytes - data was lost${failureContext()}`,
     );
-    assert.equal(dst.dstHash, src.srcHash, `SHA-256 mismatch: file corrupted in transit${failureContext()}`);
-  });
-
-  it("transfers intact when the receiver spends 2s in the save dialog", async () => {
-    // A real user takes seconds to pick a folder. A DataChannel does not buffer
-    // for a listener that is not attached yet, so if the sender were allowed to
-    // start before the receiver acknowledged, everything sent during this
-    // window would be dropped - yielding a corrupt file that reports success.
-    diagnostics = [];
-    const { src, dst } = await runTransfer({ pickerDelayMs: 2000 });
-
-    assert.equal(
-      dst.dstSize,
-      PAYLOAD_BYTES,
-      `receiver wrote ${dst.dstSize} of ${PAYLOAD_BYTES} - chunks sent during the save dialog were dropped${failureContext()}`,
-    );
-    assert.equal(dst.dstHash, src.srcHash, `SHA-256 mismatch after a delayed save dialog${failureContext()}`);
+    assert.equal(dst.hash, src.srcHash, `SHA-256 mismatch: file corrupted in transit${failureContext()}`);
+    assert.equal(dst.suggestedFilename, "payload.bin", "the file name should survive the transfer");
   });
 
   it("transfers a 48 MiB file, exercising the backpressure path", async () => {
@@ -172,10 +184,14 @@ describe("end-to-end file transfer", () => {
     // Chrome's 16 MiB send-queue cap instead, this is the test that fails:
     // Chrome throws before the guard can ever be true.
     diagnostics = [];
-    const { src, dst } = await runTransfer({ payloadBytes: BIG_PAYLOAD_BYTES, timeoutMs: 180_000 });
+    const { src, dst, swChunkCount } = await runTransfer({
+      payloadBytes: BIG_PAYLOAD_BYTES,
+      timeoutMs: 180_000,
+      countChunks: true,
+    });
 
-    assert.equal(dst.dstSize, BIG_PAYLOAD_BYTES, `receiver size mismatch${failureContext()}`);
-    assert.equal(dst.dstHash, src.srcHash, `SHA-256 mismatch on the large payload${failureContext()}`);
+    assert.equal(dst.size, BIG_PAYLOAD_BYTES, `receiver size mismatch${failureContext()}`);
+    assert.equal(dst.hash, src.srcHash, `SHA-256 mismatch on the large payload${failureContext()}`);
 
     // Throughput regression guard, asserted as a fact rather than a stopwatch.
     // Chrome negotiates a 256 KiB SCTP maximum; sending at the old hardcoded
@@ -191,91 +207,25 @@ describe("end-to-end file transfer", () => {
       `wire chunk size fell back to the ${dominant.size}B floor instead of the negotiated SCTP maximum - transfers will be roughly half speed${failureContext()}`,
     );
 
-    // Receiver writes must be batched, not one per arriving message.
+    // The receiver must batch arriving messages into far fewer writes to the
+    // download, not forward one per DataChannel frame.
     const messages = sizes.reduce((n, s) => n + s.count, 0);
     assert.ok(
-      dst.writeCount < messages / 2,
-      `receiver issued ${dst.writeCount} writes for ${messages} messages - write batching is not working${failureContext()}`,
-    );
-  });
-
-  it("resumes from the correct offset after the connection drops mid-transfer", async () => {
-    // Severs the live RTCPeerConnection partway through, then lets the peers
-    // re-pair. The receiver must reopen the same file with keepExistingData and
-    // seek to its offset; the sender must restart from that offset. Getting
-    // either wrong shows up as a size or hash mismatch, not a silent pass.
-    diagnostics = [];
-    const { src, dst } = await runTransfer({
-      payloadBytes: BIG_PAYLOAD_BYTES,
-      timeoutMs: 240_000,
-      onTransferring: async ({ senderPage, receiverPage }) => {
-        await receiverPage.waitForFunction(
-          () => document.body.innerText.includes("Receiving"),
-          undefined,
-          { timeout: 60_000 },
-        );
-        // Wait until a meaningful amount is on disk, so the resume offset is
-        // well past zero and a from-scratch restart cannot masquerade as a pass.
-        await receiverPage.waitForFunction(
-          () => {
-            const m = /([\d.]+)\s*MB\s*\//.exec(document.body.innerText);
-            return m != null && Number.parseFloat(m[1]) >= 4;
-          },
-          undefined,
-          { timeout: 60_000 },
-        );
-
-        await senderPage.evaluate(() => {
-          for (const pc of window.__test.pcs) pc.close();
-        });
-
-        await receiverPage.waitForFunction(
-          () => document.body.innerText.includes("reconnecting"),
-          undefined,
-          { timeout: 30_000 },
-        );
-      },
-    });
-
-    assert.equal(
-      dst.dstSize,
-      BIG_PAYLOAD_BYTES,
-      `receiver ended with ${dst.dstSize} of ${BIG_PAYLOAD_BYTES} bytes after resume${failureContext()}`,
-    );
-    assert.equal(dst.dstHash, src.srcHash, `SHA-256 mismatch after resume${failureContext()}`);
-
-    // A receiver that quietly restarted from zero would also end up with a
-    // matching hash, so assert the resume mechanics directly.
-    const opens = dst.writableOpens ?? [];
-    assert.ok(opens.length >= 2, `expected the file to be reopened for resume, saw ${opens.length} open(s)`);
-    const resumed = opens[opens.length - 1];
-    assert.equal(
-      resumed.keepExistingData,
-      true,
-      "resume must reopen with keepExistingData - the default truncates the file to zero",
-    );
-    assert.ok(
-      resumed.firstSeek > 0,
-      `resume must seek past the bytes already on disk, seeked to ${resumed.firstSeek}`,
-    );
-    assert.equal(
-      resumed.firstSeek,
-      resumed.bytesAtOpen,
-      "resume offset must match what was actually committed to the file",
+      swChunkCount > 0 && swChunkCount < messages / 2,
+      `receiver forwarded ${swChunkCount} chunks for ${messages} messages - write batching is not working${failureContext()}`,
     );
   });
 
   it("tells the receiver the sender cancelled, rather than looking like a network drop", async () => {
     // The whole point of the transfer-cancelled control message. A deliberate
     // stop and a dropped connection both close the channel; without the
-    // message the receiver cannot tell them apart and would sit in a reconnect
-    // loop forever waiting for a sender that is never coming back.
+    // message the receiver cannot tell them apart and would report a lost
+    // connection for a sender that in fact chose to stop.
     diagnostics = [];
     const senderCtx = await browser.newContext();
-    const receiverCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext({ acceptDownloads: true });
     await instrumentPeerConnections(senderCtx);
     await stubSenderPicker(senderCtx, { size: BIG_PAYLOAD_BYTES });
-    await stubReceiverPicker(receiverCtx, {});
 
     try {
       const senderPage = await openApp(senderCtx, statics.origin, "sender-cancel", diagnostics);
@@ -305,11 +255,6 @@ describe("end-to-end file transfer", () => {
         /sender cancelled/i,
         `receiver should name the cause${failureContext()}`,
       );
-      assert.doesNotMatch(
-        receiverText,
-        /reconnecting/i,
-        `a deliberate cancel must not put the receiver into the resume path${failureContext()}`,
-      );
     } finally {
       await senderCtx.close();
       await receiverCtx.close();
@@ -321,9 +266,8 @@ describe("end-to-end file transfer", () => {
     // exercises the server's SPA fallback serving index.html for it.
     diagnostics = [];
     const senderCtx = await browser.newContext();
-    const receiverCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext({ acceptDownloads: true });
     await stubSenderPicker(senderCtx, { size: PAYLOAD_BYTES });
-    await stubReceiverPicker(receiverCtx, {});
 
     try {
       const senderPage = await openApp(senderCtx, statics.origin, "sender-link", diagnostics);
@@ -352,22 +296,12 @@ describe("end-to-end file transfer", () => {
         "receiver-link",
         diagnostics,
       );
-
-      await senderPage.waitForFunction(
-        () => document.body.innerText.includes("Transfer complete"),
-        undefined,
-        { timeout: 120_000 },
-      );
-      await receiverPage.waitForFunction(
-        () => document.body.innerText.includes("Transfer complete"),
-        undefined,
-        { timeout: 120_000 },
-      );
+      const download = await receiverPage.waitForEvent("download", { timeout: 120_000 });
+      const dst = await digestDownload(download);
 
       const src = await senderPage.evaluate(() => window.__test);
-      const dst = await receiverPage.evaluate(() => window.__test);
-      assert.equal(dst.dstSize, PAYLOAD_BYTES, `link transfer size mismatch${failureContext()}`);
-      assert.equal(dst.dstHash, src.srcHash, `link transfer hash mismatch${failureContext()}`);
+      assert.equal(dst.size, PAYLOAD_BYTES, `link transfer size mismatch${failureContext()}`);
+      assert.equal(dst.hash, src.srcHash, `link transfer hash mismatch${failureContext()}`);
     } finally {
       await senderCtx.close();
       await receiverCtx.close();
@@ -377,13 +311,52 @@ describe("end-to-end file transfer", () => {
   it("shows a clear message when a share link has expired", async () => {
     diagnostics = [];
     const ctx = await browser.newContext();
-    await stubReceiverPicker(ctx, {});
     try {
       const page = await openApp(ctx, `${statics.origin}/zzzzzzzzz`, "receiver-deadlink", diagnostics);
       await page.locator(".error").waitFor({ state: "visible", timeout: 20_000 });
       assert.match(await page.locator(".error").innerText(), /expired or is invalid/i);
     } finally {
       await ctx.close();
+    }
+  });
+
+  it("surfaces a clear, retryable error when the connection can't be established", async () => {
+    // The primary real-world failure: two networks that can't reach each other.
+    // Sabotage the receiver's WebRTC so the offer is never applied and no answer
+    // is ever produced, which is what an unreachable peer looks like. The
+    // transport must give up with an actionable message rather than sitting on
+    // "Connecting…" forever.
+    diagnostics = [];
+    const senderCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext({ acceptDownloads: true });
+    await stubSenderPicker(senderCtx, { size: PAYLOAD_BYTES });
+    await receiverCtx.addInitScript(() => {
+      // Never resolves: the receiver can never complete the handshake, so the
+      // connect timeout is the only thing that can end the wait.
+      RTCPeerConnection.prototype.setRemoteDescription = () => new Promise(() => {});
+    });
+
+    try {
+      const senderPage = await openApp(senderCtx, statics.origin, "sender-timeout", diagnostics);
+      const receiverPage = await openApp(receiverCtx, statics.origin, "receiver-timeout", diagnostics);
+      await pairAndStart(senderPage, receiverPage);
+
+      // Well inside the 25s connect timeout plus teardown margin.
+      await receiverPage.locator(".error").waitFor({ state: "visible", timeout: 40_000 });
+      const text = await receiverPage.locator(".error").innerText();
+      assert.match(
+        text,
+        /connect|timed out|blocking/i,
+        `receiver should show an actionable connection error, got "${text}"${failureContext()}`,
+      );
+      // And it must offer a way forward, not a dead end.
+      assert.ok(
+        await receiverPage.getByRole("button", { name: "Try again" }).isVisible(),
+        `a failed connection should be retryable${failureContext()}`,
+      );
+    } finally {
+      await senderCtx.close();
+      await receiverCtx.close();
     }
   });
 
@@ -394,9 +367,8 @@ describe("end-to-end file transfer", () => {
     // it works.
     diagnostics = [];
     const senderCtx = await browser.newContext();
-    const receiverCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext({ acceptDownloads: true });
     await withoutFileSystemAccess(senderCtx);
-    await stubReceiverPicker(receiverCtx, {});
 
     const payload = makePayload(PAYLOAD_BYTES);
     const srcHash = createHash("sha256").update(payload).digest("hex");
@@ -424,29 +396,23 @@ describe("end-to-end file transfer", () => {
       );
       const code = (await senderPage.locator(".code").textContent()).trim();
 
-      await receiverPage.getByPlaceholder("Input key").fill(code);
-      await receiverPage.getByRole("button", { name: "Connect" }).click();
+      const downloadPromise = receiverPage.waitForEvent("download", { timeout: 120_000 });
+      await connectReceiver(receiverPage, code);
+      const dst = await digestDownload(await downloadPromise);
 
-      await receiverPage.waitForFunction(
-        () => document.body.innerText.includes("Transfer complete"),
-        undefined,
-        { timeout: 120_000 },
-      );
-
-      const dst = await receiverPage.evaluate(() => window.__test);
-      assert.equal(dst.dstSize, PAYLOAD_BYTES, `size mismatch without FSA${failureContext()}`);
-      assert.equal(dst.dstHash, srcHash, `hash mismatch without FSA${failureContext()}`);
+      assert.equal(dst.size, PAYLOAD_BYTES, `size mismatch without FSA${failureContext()}`);
+      assert.equal(dst.hash, srcHash, `hash mismatch without FSA${failureContext()}`);
     } finally {
       await senderCtx.close();
       await receiverCtx.close();
     }
   });
 
-  it("receives via the Service Worker when there is no File System Access API", async () => {
-    // The Firefox/Safari receive path. FSA is deleted, so the receive card
-    // must fall back to streaming into a real browser download - which
-    // Playwright captures, letting us hash the actual delivered file rather
-    // than an in-page stub.
+  it("receives straight into a browser download, no save dialog", async () => {
+    // The default receive path everywhere: bytes stream through the Service
+    // Worker into a normal browser download that lands in Downloads with no
+    // picker - the same one-tap behaviour as mobile Chrome. FSA is deleted to
+    // prove the receiver never depends on it.
     diagnostics = [];
     const senderCtx = await browser.newContext();
     const receiverCtx = await browser.newContext({ acceptDownloads: true });
@@ -457,32 +423,16 @@ describe("end-to-end file transfer", () => {
       const senderPage = await openApp(senderCtx, statics.origin, "sender-sw", diagnostics);
       const receiverPage = await openApp(receiverCtx, statics.origin, "receiver-sw", diagnostics);
 
-      await senderPage.getByRole("button", { name: "Choose file" }).click();
-      await senderPage.getByRole("button", { name: "Send", exact: true }).click();
-      await senderPage.waitForFunction(
-        () => /^\d{6}$/.test(document.querySelector(".code")?.textContent?.trim() ?? ""),
-        undefined,
-        { timeout: 20_000 },
-      );
-      const code = (await senderPage.locator(".code").textContent()).trim();
+      const code = await stageAndGetCode(senderPage);
 
       const downloadPromise = receiverPage.waitForEvent("download", { timeout: 120_000 });
-      await receiverPage.getByPlaceholder("Input key").fill(code);
-      await receiverPage.getByRole("button", { name: "Connect" }).click();
+      await connectReceiver(receiverPage, code);
+      const dst = await digestDownload(await downloadPromise);
 
-      const download = await downloadPromise;
-      const file = await download.path();
-      assert.ok(file, `no download was produced${failureContext()}`);
-
-      const bytes = await readFile(file);
       const src = await senderPage.evaluate(() => window.__test);
-      assert.equal(bytes.length, PAYLOAD_BYTES, `download size mismatch${failureContext()}`);
-      assert.equal(
-        createHash("sha256").update(bytes).digest("hex"),
-        src.srcHash,
-        `Service Worker download hash mismatch${failureContext()}`,
-      );
-      assert.equal(download.suggestedFilename(), "payload.bin", "filename should survive the SW");
+      assert.equal(dst.size, PAYLOAD_BYTES, `download size mismatch${failureContext()}`);
+      assert.equal(dst.hash, src.srcHash, `Service Worker download hash mismatch${failureContext()}`);
+      assert.equal(dst.suggestedFilename, "payload.bin", "filename should survive the SW");
     } finally {
       await senderCtx.close();
       await receiverCtx.close();
@@ -523,9 +473,8 @@ describe("end-to-end file transfer", () => {
     // the wire and the receiver must say so instead of reporting success.
     diagnostics = [];
     const senderCtx = await browser.newContext();
-    const receiverCtx = await browser.newContext();
+    const receiverCtx = await browser.newContext({ acceptDownloads: true });
     await stubSenderPicker(senderCtx, { size: PAYLOAD_BYTES });
-    await stubReceiverPicker(receiverCtx, {});
     // Corrupt one chunk on the way out, after hashing but before sending.
     await senderCtx.addInitScript(() => {
       const send = RTCDataChannel.prototype.send;
@@ -563,9 +512,8 @@ describe("end-to-end file transfer", () => {
 
   it("sends multiple files and folders as one .zip, structure intact", async () => {
     // Three items including nested paths and a duplicate top-level folder. The
-    // receiver has no File System Access API, so it takes the Service-Worker
-    // path and the .zip lands as a real download Playwright can read - then we
-    // unzip it in Node and check the structure, per-file bytes, and hashes.
+    // receiver streams the .zip into a real download Playwright can read - then
+    // we unzip it in Node and check the structure, per-file bytes, and hashes.
     diagnostics = [];
     const specs = [
       { path: "photos/a.jpg", size: 5000 + 123, seed: 0x1111 },
@@ -575,7 +523,6 @@ describe("end-to-end file transfer", () => {
     const senderCtx = await browser.newContext();
     const receiverCtx = await browser.newContext({ acceptDownloads: true });
     await stubSenderMultiFiles(senderCtx, specs);
-    await withoutFileSystemAccess(receiverCtx);
 
     try {
       const senderPage = await openApp(senderCtx, statics.origin, "sender-multi", diagnostics);
@@ -597,8 +544,7 @@ describe("end-to-end file transfer", () => {
       const code = (await senderPage.locator(".code").textContent()).trim();
 
       const downloadPromise = receiverPage.waitForEvent("download", { timeout: 120_000 });
-      await receiverPage.getByPlaceholder("Input key").fill(code);
-      await receiverPage.getByRole("button", { name: "Connect" }).click();
+      await connectReceiver(receiverPage, code);
 
       const download = await downloadPromise;
       assert.match(download.suggestedFilename(), /\.zip$/, `expected a .zip download${failureContext()}`);
@@ -632,8 +578,6 @@ describe("end-to-end file transfer", () => {
   it("shows a clean error for an unknown pairing code", async () => {
     diagnostics = [];
     const ctx = await browser.newContext();
-    await stubReceiverPicker(ctx, {});
-    await stubSenderPicker(ctx, { size: 1024 });
     try {
       const page = await openApp(ctx, statics.origin, "receiver-badcode", diagnostics);
       await page.getByPlaceholder("Input key").fill("999999");
@@ -650,8 +594,6 @@ describe("end-to-end file transfer", () => {
   it("rejects a malformed pairing code without contacting the server", async () => {
     diagnostics = [];
     const ctx = await browser.newContext();
-    await stubReceiverPicker(ctx, {});
-    await stubSenderPicker(ctx, { size: 1024 });
     try {
       const page = await openApp(ctx, statics.origin, "receiver-malformed", diagnostics);
       await page.getByPlaceholder("Input key").fill("12");
@@ -688,8 +630,8 @@ describe("end-to-end file transfer", () => {
         },
       });
 
-      assert.equal(dst.dstSize, BIG_PAYLOAD_BYTES, `size mismatch after signaling death${failureContext()}`);
-      assert.equal(dst.dstHash, src.srcHash, `hash mismatch after signaling death${failureContext()}`);
+      assert.equal(dst.size, BIG_PAYLOAD_BYTES, `size mismatch after signaling death${failureContext()}`);
+      assert.equal(dst.hash, src.srcHash, `hash mismatch after signaling death${failureContext()}`);
     } finally {
       await localStatics.stop();
       await killable.stop();

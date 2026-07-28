@@ -51,6 +51,7 @@ export class WebRtcTransport {
   private dataChannel: RTCDataChannel | null = null;
   private unsubscribers: (() => void)[] = [];
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
 
   private readonly signaling: SignalingClient;
@@ -211,25 +212,59 @@ export class WebRtcTransport {
     return opened;
   }
 
-  private waitForChannelsOpen(): Promise<TransportChannels> {
+  private waitForChannelsOpen(timeoutMs = 25_000): Promise<TransportChannels> {
     return new Promise((resolve, reject) => {
+      const finish = (fn: () => void) => {
+        if (this.pollTimer) clearInterval(this.pollTimer);
+        if (this.connectTimer) clearTimeout(this.connectTimer);
+        this.pc.removeEventListener("connectionstatechange", onStateChange);
+        fn();
+      };
+
       const check = () => {
         if (this.closed) {
-          if (this.pollTimer) clearInterval(this.pollTimer);
-          reject(new Error("Transport closed before the connection was established."));
-          return true;
+          finish(() => reject(new Error("Transport closed before the connection was established.")));
+          return;
         }
         if (
           this.controlChannel?.readyState === "open" &&
           this.dataChannel?.readyState === "open" &&
           this.bufferedControl
         ) {
-          if (this.pollTimer) clearInterval(this.pollTimer);
-          resolve({ control: this.bufferedControl, data: this.dataChannel });
-          return true;
+          const channels = { control: this.bufferedControl, data: this.dataChannel };
+          finish(() => resolve(channels));
         }
-        return false;
       };
+
+      // A failed ICE negotiation is terminal - reject at once rather than
+      // waiting out the whole timeout. Without this the UI sat on "Connecting…"
+      // forever whenever the two networks couldn't reach each other.
+      const onStateChange = () => {
+        if (this.pc.connectionState === "failed") {
+          finish(() =>
+            reject(
+              new Error(
+                "Couldn't connect to the other device. Your networks may be blocking a direct " +
+                  "connection — try again, ideally with both devices on the same Wi-Fi.",
+              ),
+            ),
+          );
+        }
+      };
+      this.pc.addEventListener("connectionstatechange", onStateChange);
+
+      // Backstop: some failures never reach state "failed" (e.g. no answer at
+      // all), so cap the wait and surface the same actionable error.
+      this.connectTimer = setTimeout(() => {
+        finish(() =>
+          reject(
+            new Error(
+              "Connection timed out. The other device didn't finish connecting — check you're both " +
+                "online and try again.",
+            ),
+          ),
+        );
+      }, timeoutMs);
 
       this.pollTimer = setInterval(check, 50);
     });
@@ -278,6 +313,7 @@ export class WebRtcTransport {
   close(): void {
     this.closed = true;
     if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.connectTimer) clearTimeout(this.connectTimer);
     // Unsubscribing matters as much as closing the channels: reconnect-resume
     // builds a second transport on the same SignalingClient, and a leftover
     // listener here would race the new one for every offer/answer/candidate.

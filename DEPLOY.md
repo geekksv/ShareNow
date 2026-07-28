@@ -83,6 +83,39 @@ covering exactly that.
 
 ---
 
+## Reliable cross-network connections (optional TURN)
+
+Most transfers connect directly, peer-to-peer, and no server sees a byte. But some networks —
+typically a phone on mobile data talking to a laptop on Wi-Fi behind a strict NAT/firewall — can
+only connect through a **TURN relay**. ShareNow ships with the free community Open Relay pool as a
+best-effort fallback, but it is a tiny shared quota and is often unavailable, so those connections
+can fail with *"Couldn't connect to the other device."*
+
+To make cross-network connections reliable, add your own TURN server to `config.json`. When
+`iceServers` is present it **replaces** the built-in defaults, so include STUN too:
+
+```json
+{
+  "signalingUrl": "",
+  "iceServers": [
+    { "urls": "stun:stun.l.google.com:19302" },
+    {
+      "urls": ["turn:your-turn-host:3478", "turn:your-turn-host:3478?transport=tcp"],
+      "username": "YOUR_USERNAME",
+      "credential": "YOUR_CREDENTIAL"
+    }
+  ]
+}
+```
+
+A free [metered.ca](https://www.metered.ca/tools/openrelay/) account (50 GB/month) gives you a real
+key in a minute; [Cloudflare Calls](https://developers.cloudflare.com/calls/turn/) and a self-hosted
+[coturn](https://github.com/coturn/coturn) are the other common options. Edit `config.json`, redeploy
+(it's a static file — no rebuild needed), and reload. Relayed transfers show **Relayed** on the
+card, so you can confirm it's being used.
+
+---
+
 ## Keeping it awake
 
 A free service sleeps after 15 minutes idle. To avoid the ~1 minute wake, have something request

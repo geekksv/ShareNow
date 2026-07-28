@@ -4,6 +4,13 @@
 
 export interface RuntimeConfig {
   signalingUrl: string;
+  /**
+   * Optional ICE servers. When set, they replace the built-in STUN/TURN
+   * defaults - the escape hatch for adding a working TURN relay (e.g. a free
+   * metered.ca key) without a rebuild, so cross-network connections that need
+   * a relay can succeed. Omit to use the defaults.
+   */
+  iceServers?: RTCIceServer[];
 }
 
 let cached: RuntimeConfig | null = null;
@@ -20,6 +27,7 @@ export async function loadConfig(): Promise<RuntimeConfig> {
   // edit. Passing "" straight through would reach io("") and connect nowhere.
   cached = {
     signalingUrl: raw.signalingUrl?.trim() || window.location.origin,
+    iceServers: Array.isArray(raw.iceServers) && raw.iceServers.length > 0 ? raw.iceServers : undefined,
   };
   return cached;
 }
